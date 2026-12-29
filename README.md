@@ -2,54 +2,50 @@
 
 # MesaRadiant
 
-A local fork of [CRadiant / WifeRadiant](https://github.com/erysdren/WifeRadiant), the open-source,
-cross-platform level editor for idTech, Source Engine, and GoldSrc based games, extended for
-**Black Mesa** (Source) VMF maps.
+A level editor for **Black Mesa** (Source engine) VMF maps: a fork of [WifeRadiant / CRadiant](https://github.com/erysdren/WifeRadiant),
+the open-source Radiant editor for idTech, Source and GoldSrc games, which itself comes from
+[NetRadiant-custom](https://github.com/Garux/netradiant-custom).
 
-> **About this fork:** the changes listed under [MesaRadiant additions](#mesaradiant-additions) are not
-> from upstream and were written with an AI assistant (Claude). Upstream does not accept AI code,
-> so do not submit them there. This copy is local-only.
+> **About this fork:** everything listed under [Features](#features) was added in this fork, written with an AI assistant
+> (Claude). Upstream does not accept AI-written code, so do not send these changes there.
+> The brush, patch and general editing tools come from upstream.
 
-The rest of this file, from the Patreon line on, is upstream's README with its lists updated where this fork
-closes an item, and its screenshots replaced by Black Mesa ones (`docs/screenshots`).
-
-Nightly, weekly, and monthly builds can be found [on my Patreon](https://www.patreon.com/c/erysdren).
-
-## THIS PROJECT IS STILL IN AN EARLY ALPHA STATE!<br/>DO NOT OVERWRITE HAMMER-MADE VMFS WITH THIS!<br/>MAKE BACKUPS!
+> **Alpha.** Back up Hammer-made VMFs before saving them with MesaRadiant. Developed and tested on **macOS (Apple Silicon)**
+> with Black Mesa and its `opfor` mod; Windows and Linux builds are not tested.
 
 ![bm_c1a0a in MesaRadiant: Game View with dynamic lights; a security guard selected, its keys in the property grid](docs/screenshots/main_window.png)
 
 *Black Mesa's `bm_c1a0a` in Game View with dynamic lights; the selected security guard's keys in the property grid.*
 
-Upstream's screenshots (Half-Life 2, Quake 3, Doom 3, Portal) are in [`.github/`](.github).
+## Getting started
 
-## FAQ
+1. Build (see [Compiling](#compiling)) and run `install/MesaRadiant.<arch>`.
+2. Pick **Black Mesa** in the game dialog and set **Engine Path** (*Preferences → Game*) to the Black Mesa install folder,
+   the one holding `bms/` and `bin/`.
+3. For a mod, *Preferences → Game → Select mod*: Black Mesa, or **Custom** with its `fs_game` folder (for example `opfor`).
+   The mod's `gameinfo.txt` decides what is mounted.
+4. Set the paths of `vbsp`, `vvis`, `vrad`, `studiomdl` and `vtex` in Preferences if they are not in `<engine>/bin/`.
 
-- Q: How do I load an FGD in the editor?
-	- A: FGDs must be placed inside the CRadiant gamepack directory, like so: `CRadiant/gamepacks/hl2.game/hl2/halflife2.fgd`
-- Q: How do I load WADs for GoldSrc/Quake games?
-	- A: Unfortunately there is currently no way to manage WADs, CRadiant will automatically load any WADs it finds in the game directory, i.e. `Half-Life/valve/halflife.wad`
-- Q: How do I make CRadiant a "local" installation?
-	- A: Create an empty folder called "settings" in the CRadiant directory and the editor will save settings into there instead.
+The FGDs are read from the gamepack: `gamepacks/bms.game/bms/bms.fgd` (with `base.fgd` and `halflife2.fgd`).
+To keep the settings next to the editor (a portable copy), create an empty `settings` folder in the `install` directory.
 
-## MesaRadiant additions
+## Features
 
-### Black Mesa setup
+### Game setup
 
-- Gamepack `bms.game` (`gamepacks/bms.game/bms/*.fgd`). Point the game path at the Black Mesa install.
-- Mods: *Preferences → Game → Select mod*: Black Mesa, or **Custom** with any `fs_game` folder (for example `opfor`).
-  The mod's `gameinfo.txt` decides what is mounted.
+- Gamepack `bms.game`. File → Open / Save start in the mod's `mapsrc` folder when it has one, else `maps`.
 - `gameinfo.txt`: SearchPaths are mounted as the game does (`custom/*`, VPKs inside mounted folders), plus `InstancePath`.
-  *Misc → Game Info* edits the file with syntax highlighting.
-- File → Open / Save start in the mod's `mapsrc` folder when it has one, else `maps`.
-- Build menu: compilers run directly, without writing a temporary shell script; the console is shown while building.
+  *Misc → Game Info* edits the file with syntax highlighting; *Misc → File System* shows what is mounted.
+- Build menu: the compilers run directly (no temporary shell script); their output goes to the console, which is shown
+  while building.
 
 ### VMF maps
 
 - **Displacements:** loaded, drawn, saved, and edited with tools modelled on Hammer's (paint geometry/alpha, raise/lower, smooth, carve, sew, subdivide, invert alpha).
 - **Visgroups:** become layers, nested; hidden visgroups load hidden; written back as visgroups.
 - **Instances:** `func_instance` maps are drawn in place (with `InstancePath`).
-- **Cordons, cameras, version info** and data the editor does not edit (smoothing groups, other `editor{}` keys) are kept on save.
+- **Cordons**, the map version and data the editor does not edit (`dispinfo`, smoothing groups, other `editor{}` keys,
+  colors, comments) are kept on save.
 - `lightmapscale` is editable in the Surface Inspector.
 - **Groups:** Hammer's groups (`groupid`, world `group{}` blocks) are kept and made: *Edit → Group / Ungroup*
   (Cmd+Option+G / Cmd+Option+U, Group toolbar), undoable. Clicking a member selects its group;
@@ -81,15 +77,18 @@ Upstream's screenshots (Half-Life 2, Quake 3, Doom 3, Portal) are in [`.github/`
 
 - Properties as a list or a property grid (preference); spawnflags on their own tab; key descriptions.
 - Pickers inside the value fields (icons): model, material, sound, particle effect, scene (.vcd), skybox, entity from the
-  camera, angles from a point clicked in 2D; targetname "fix" button (`<classname>_<n>`).
+  3D view (a targetname is made when it has none), angles that look at a point clicked in the 2D or 3D view; targetname "fix" button (`<classname>_<n>`).
 - Entity I/O: Outputs/Inputs tabs, *Add Output* dialog with output, target (picker), input and delay.
 - Class picker with model thumbnails you can turn with the mouse.
 
 ### Windows and browsers
 
-- **Model Browser**, **Material Browser** (texture-panel style grid, preview), **Particle Browser**, **Sound Browser**
-  (play with timer, edit soundscripts as properties or raw), **Skybox Browser** (cubemap preview).
-- **Material editor:** create/edit VMTs with preview; image (TGA, PNG, JPG, PSD...) → VTF conversion. Right-click in Textures: new material.
+- **Model Browser** and **Material Browser**: the Models and Textures panels as pickers (folder tree, thumbnail grid),
+  opened from the model and material fields. **Particle Browser** (live preview), **Sound Browser** (play with a timer,
+  edit soundscripts as properties or raw), **Skybox Browser** (cubemap preview).
+- **Material Editor:** create and edit VMTs with highlighting and a texture preview; images (TGA, PNG, JPG, BMP, PSD, HDR, GIF)
+  are copied to `materialsrc` and converted to VTF with `vtex` (or sourcepp when vtex is not set). Right-click in Textures:
+  *Create Material* / *Edit Material*.
 - **Model Properties:** skin, body groups, animation with frame number, attachments (axes), collision model, rendercolor,
   modelscale, with a live preview.
 - **Choreo Scene:** scene list, preview on the map's actors (or a stand-in), Faceposer-style **timeline** (drag events, change
@@ -139,28 +138,43 @@ Upstream's screenshots (Half-Life 2, Quake 3, Doom 3, Portal) are in [`.github/`
 - On map load the camera starts 72 units above `info_player_start`, facing its angles.
 - Black Mesa theme, splash, icon and About box. The Edit menu has no macOS dictation, emoji or AutoFill items.
 
-### Fixes
+### Fixes over upstream
 
 - Brush drag snapping on HiDPI / external displays (moved two grid steps).
-- Ctrl+Tab switches 2D views; typing in the entity class list no longer triggers shortcuts; panel shortcuts (N, O, T, L)
+- Control+Tab switches 2D views; typing in the entity class list no longer triggers shortcuts; panel shortcuts (N, O, T, L)
   focus an open panel instead of closing it.
 - Several crashes (selection callbacks, instances referencing themselves).
 
+## Known limitations
+
+- VMF: `viewsettings` and the `cameras` block are not kept; entity and solid ids are renumbered on save (side ids are kept, so overlays keep their faces).
+- FGDs are only read from the gamepack folder.
+- Water has refraction, fog and sky reflection, but no reflection of the scene.
+- Particles, beams and other effects are previews written for the editor, not the game's renderer; some look different.
+- Physics is the editor's own solver, not the game's (IVP): results are close to the game's but not the same; a ragdoll's
+  parts do not collide with each other, and unselected ragdolls are not obstacles.
+- Choreo preview: *face* events (turning the body) are not shown; actors on the stand-in model do not look at targets.
+
 ## Compiling
 
-On Linux, building requires the `libxml2-devel`, `qt6-qtbase-devel` and `qt6-svg-dev` packages
-(note that package names vary by distro).
+Requires CMake and Qt 6 (Core, Gui, Widgets, Svg, OpenGL, OpenGLWidgets). The other dependencies (sourcepp v2026.11.1,
+libxml2, zlib-ng, pugixml, stb, assimp, ...) are fetched by CMake on the first configure, which needs a network connection.
+
+macOS (Homebrew):
 
 ```bash
-cmake -Bbuild -S.
-cmake --build build
+brew install cmake qt
+cmake -B build -S . -DCMAKE_PREFIX_PATH=/opt/homebrew
+cmake --build build -j8
 ```
 
-A fully prepared copy of the editor will be placed under the `install`
-directory (`install/MesaRadiant.<arch>`). sourcepp is pinned at v2026.11.1.
+Linux: install your distro's Qt 6 development packages (base and svg), then the same `cmake` commands without the prefix path.
+
+The editor is placed with its data under `install/` (`install/MesaRadiant.<arch>`).
 
 ## Credits
 
+- [erysdren](https://github.com/erysdren) and the [WifeRadiant / CRadiant](https://github.com/erysdren/WifeRadiant) contributors
 - [sourcepp](https://github.com/craftablescience/sourcepp)
 - [NetRadiant](https://netradiant.gitlab.io/)
 - [NetRadiant-custom](https://github.com/Garux/netradiant-custom)
@@ -174,161 +188,3 @@ directory (`install/MesaRadiant.<arch>`). sourcepp is pinned at v2026.11.1.
 - [pandoc-ext/include-files](https://github.com/pandoc-ext/include-files)
 - [Paril](https://github.com/Paril/)
 
-## Features
-
-### Can Do
-
-- Load VMF maps
-	- ~~FIXME: Discards Displacements.~~ (MesaRadiant)
-	- ~~FIXME: Discards Visgroups.~~ (MesaRadiant)
-	- FIXME: Discards some metadata, like `viewsettings` and `mapversion`.
-	- ~~FIXME: Discards Cordons.~~ (MesaRadiant: kept as read)
-	- ~~FIXME: Discards Cameras.~~ (MesaRadiant: kept as read)
-	- FIXME: Discards VMF object IDs
-- Save VMF maps
-	- ~~FIXME: Sometimes solids are saved incorrectly and then the map won't compile.~~
-- Load VMT materials
-	- ~~FIXME: Doesn't prioritize loading the `%tooltexture` VTF before `$basetexture`.~~
-- Load VTF textures
-	- ~~FIXME: something's wrong with the code somewhere and it can't load **loose** VTFs. need to fix.~~
-- Load files from VPKs, GMAs and GCFs
-	- FIXME: Doesn't support "old style" VPK layouts, like from Source SDK 2006.
-	- ~~TODO: Support VTMB VPKs. They can already be loaded by sourcepp, but my code assumes that the filenames end with `_dir.vpk`, which the VTMB ones don't.~~
-	- ~~TODO: Support Garry's Mod GMAs. They can already be loaded by sourcepp, but my code needs some adjustments for it to work right.~~
-- Load MDL models
-	- ~~FIXME: Only loads the first MDL surface, so some models are missing chunks.~~
-- Compile Maps
-- Load FGDs
-	- FIXME: Only loads them from gamepacks directory.
-	- ~~FIXME: Doesn't load choice/list keyvalues.~~
-	- ~~FIXME: Doesn't write default keyvalues to the saved map, like Hammer does.~~
-	- ~~FIXME: Discards Source Entity I/O keys.~~
-	- FIXME: Duplicates keys and choices in some cases.
-- Hotspot Texturing (like Hammer++ and Source 2 Hammer)
-- Optionally parse Source Engine format `gameinfo.txt`
-	- Any gamepack type can use it for mounting directories into the editor, not just Source
-	- Supports `custom/*` recursive directory mounting, like Source does
-
-### Can't Do (yet):
-
-(MesaRadiant does all five below; see [MesaRadiant additions](#mesaradiant-additions).)
-
-- Displacements
-	- Might be a tough challenge to modify Patch support into Displacement support. I was told that [FTEQW](https://github.com/fte-team/fteqw) has code for converting Displacements into Q3-style bezier curves.
-- Source Entity I/O
-	- Mostly a UI issue. In the short term it will be better to just document the plaintext format of I/O strings, and make sure they don't get merged in the saved VMF.
-	- **NOTE**: All Source Entity I/O strings have the following format: `target,inputName,dataString,delayinSeconds,numUses`, so you could enter them manually as entity keys.
-- Visgroups
-	- May require some restructuring of Radiant internals to achieve. Radiant's "layers" system doesn't seem to be the same.
-- Decals
-	- Probably should look at [TrenchBroom](https://github.com/TrenchBroom/TrenchBroom/)'s implementation for reference.
-- Instances
-	- Could be done similarly to TrenchBroom's linked groups, but allowing them to be loaded from external files.
-	- For non-Source gamepacks, will require a "map export" feature to merge all the groups/instances.
-
-### To Do:
-
-- Improve WAD handling for GoldSrc gamepacks
-	- Allow you to choose which WADs get mounted instead of mounting all the ones it can find
-	- Write `wad` keyvalue in the `worldspawn` entity so GoldSrc compile tools can work properly
-- Allow you to pick which texture directories to load (like TrenchBroom)
-- Add read/write support of [J.A.C.K.](https://store.steampowered.com/app/496450/JACK/) map files for better GoldSrc developer interop
-- Add read-only support of Worldcraft map files for loading legacy GoldSrc maps
-- Simple prefab system
-	- Support Worldcraft `.ol` prefab libraries
-	- Support general prefabs loaded from a folder
-- Parse TrenchBroom-specific map keys
-	- Convert TrenchBroom map layers into Radiant map layers
-- ~~Replace the external PNG and JPG loaders with `stb_image` for less dependencies~~
-- Replace `libxml2` with [`pugixml`](https://pugixml.org/)
-- See if a web-based version (with Emscripten and WASM) is possible
-- Use Qt resource system to pack essential files into the executable so they arent sitting around loose
-- Add system-wide search paths for additional gamepacks on all platforms
-- Remove the version checking stuff with the `RADIANT_MAJOR`/ `RADIANT_MINOR` files
-- Move asset loading to a thread so it doesn't lock up the whole program when loading a big map
-- Project manager window
-- Gamepack editor window
-- Embed Surface Dialog window in Textures group panel
-- Quake 4 support / improved idTech 4 support
-	- ~~Fix entity definitions not loading~~
-	- ~~Add realtime lighting preview~~
-	- Fix crash when entering vertex editing mode on patches in idTech4 maps
-- Nuclide support
-	- Support patchDef2WS and patchDef3/patchDef3WS in q3map2
-- ~~Support Ghoul 2 models (GLA/GLM)~~
-- Add physics sim bakes with [Box3D](https://github.com/erincatto/box3d)
-- ~~Add `func_breakable_surf` hack (also, investigate other entity-specific Hammer hacks)~~
-- ~~Add filter/search to model browser~~ (MesaRadiant)
-- ~~Show model skins~~ (MesaRadiant)
-- Import tb2pov.py tool I made and add a POV-Ray gamepack (why not?)
-- ~~Investigate inverted angles for stuff like `light_spot` and `light_environment`~~ (MesaRadiant)
-- ~~Investigate inverted angles for certain types of Source MDLs (sourcepp issue?)~~ (MesaRadiant)
-- ~~Support `pitch` keyvalue seperate from `angle` and `angles`~~ (MesaRadiant)
-- ~~Support rendering images and `.spr` files as sprites in-editor~~ (MesaRadiant)
-- ~~Add shader directory exclusion stuff to hide `models` directory~~
-	- ~~Respect `@MaterialExclusion` in FGDs~~
-- ~~Hotspot texturing~~
-	- ~~[https://developer.valvesoftware.com/wiki/Hotspot_texturing](https://developer.valvesoftware.com/wiki/Hotspot_texturing)~~
-	- ~~[https://github.com/koerismo/Hammer-Hotspots](https://github.com/koerismo/Hammer-Hotspots)~~
-	- ~~[https://wiki.stratasource.org/modding/formats/vtf-hotspot-resource](https://wiki.stratasource.org/modding/formats/vtf-hotspot-resource)~~
-	- ~~[https://wiki.stratasource.org/modding/formats/vtf-hotspot-text-format](https://wiki.stratasource.org/modding/formats/vtf-hotspot-text-format)~~
-	- ~~sourcepp supports `.hot` files and VTF hotspot resources~~
-- ~~Optionally parse Source Engine `gameinfo.txt`~~
-- make `q3map2`/`wrmap` a library with a thin CLI wrapper for easier embedding into other applications
-- Drop `assimp` dependency (it uses AI code)
-
-### Random feature highlights
-
-(Note that this feature list is copied entirely from [NetRadiant-custom](https://github.com/Garux/netradiant-custom))
-
-* WASD camera binds
-* Fully supported editing in 3D view (brush and entity creation, all manipulating tools)
-* Uniform merge algorithm, merging selected brushes, components and clipper points
-* Free and robust vertex editing, also providing abilities to remove and insert vertices
-* UV Tool (edits texture alignment of selected face or patch)
-* Autocaulk
-* Model browser
-* Brush faces extrusion
-* Left mouse button click tunnel selector, paint selector
-* Numerous mouse shortcuts (see help->General->Mouse Shortcuts)
-* Focus camera on selected (Tab)
-* Snapped modes of manipulators
-* Draggable renderable transform origin for manipulators
-* Quick vertices drag / brush faces shear shortcut
-* Simple shader editor
-* Texture painting by drag
-* Seamless brush face<->face, patch<->face texture paste
-* Customizable keyboard shortcuts
-* Customizable GUI themes, fonts
-* MeshTex plugin
-* Patch thicken
-* All patch prefabs are created aligned to active projection
-* Filters toolbar with extra functions on right mouse button click
-* Viewports zoom in to mouse pointer
-* \'all Supported formats\' default option in open dialogs
-* Opening *.map, sent via cmd line (can assign *.map files in OS to be opened with radiant)
-* Texture browser: show alpha transparency option
-* Texture browser: search in directories and tags trees
-* Texture browser: search in currently shown textures
-* CSG Tool (aka shell modifier)
-* Working region compilations (build a map with region enabled = compile regioned part only)
-* QE tool in a component mode: perform drag w/o hitting any handle too
-* Map info dialog: + Total patches, Ingame entities, Group entities, Ingame group entities counts
-* Connected entities selector/walker
-* Build->customize: list available build variables
-* 50x faster light radius rendering
-* Light power is adjustable by mouse drag
-* Anisotropic textures filtering
-* Optional MSAA in viewports
-* New very fast entity names rendering system
-* Support \'stupid quake bug\'
-* Arbitrary texture projections for brushes and curves
-* Fully working texture lock, supporting any affine transformation
-* Texture locking during vertex and edge manipulations
-* Brush resize (QE tool): reduce selected faces amount to most wanted ones
-* Support brush formats, as toggleable preference: Axial projection, Brush primitives, Valve 220
-* Autodetect brush type on map opening
-* Automatic AP, BP and Valve220 brush types conversion on map Import and Paste
-* New bbox styled manipulator, allowing any affine transform (move, rotate, scale, skew)
-* rendering of Q3 shader based skyboxes
-* Incredible number of fixes and options
