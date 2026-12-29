@@ -76,7 +76,7 @@
 #include "archivelib.h"
 #include "imagelib.h"
 
-#include <kvpp/kvpp.h>
+#include "kv1.h"
 #include "vtflib.h"
 #include "math/pi.h"
 #include <chrono>
@@ -847,7 +847,7 @@ HotSpotDef* evaluateHotSpotDef( const char *textureName, const char *hotSpotDefN
 
 	ScopedArchiveBuffer buffer(*f);
 	std::string_view kv1Data((char *)buffer.buffer, (char *)buffer.buffer + buffer.length);
-	kvpp::KV1 kv1(kv1Data);
+	kv1::KV1 kv1(kv1Data);
 	f->release();
 
 	std::vector<HotSpotDef::Rect> rects;
@@ -1935,7 +1935,7 @@ static void vmt_textureCandidates( const Element& root, int depth, std::vector<s
 	if ( auto& material = root["$material"]; material && depth < 2 ) {
 		if ( ArchiveFile* file = GlobalFileSystem().openFile( std::format( "materials/{}.vmt", vmt_textureName( material.getValue() ) ).c_str() ) ) {
 			ScopedArchiveBuffer buffer( *file );
-			kvpp::KV1 kv1( std::string_view( (char*)buffer.buffer, (char*)buffer.buffer + buffer.length ) );
+			kv1::KV1 kv1( std::string_view( (char*)buffer.buffer, (char*)buffer.buffer + buffer.length ) );
 			if ( kv1.getChildCount() > 0 )
 				vmt_textureCandidates( kv1[0], depth + 1, out );
 			file->release();
@@ -1957,7 +1957,7 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 
 	std::string_view kv1Data((char *)buffer.buffer, (char *)buffer.buffer + buffer.length);
 
-	kvpp::KV1 kv1(kv1Data);
+	kv1::KV1 kv1(kv1Data);
 
 	auto& vmtBaseTexture = kv1[0]["$basetexture"];
 	auto shaderName = StringStream<64>( PathCleaned( PathExtensionless( filename ) ) );
@@ -1966,7 +1966,7 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 	std::vector<std::string> candidates;
 	vmt_textureCandidates( kv1[0], 0, candidates );
 	std::string waterNormal;
-	if ( sourcepp::string::iequals( kv1[0].getKey(), "water" ) ) {
+	if ( kv1::iequals( kv1[0].getKey(), "water" ) ) {
 		candidates.insert( candidates.begin(), "dev/water" ); // what the DX70 fallbacks show, tinted below
 		if ( auto& normal = kv1[0]["$normalmap"]; normal && !normal.getValue().empty() ) // its ripples, shaded (loadVtfWaterShade)
 			candidates.insert( candidates.begin(), waterNormal = vmt_textureName( normal.getValue() ) );
@@ -1995,8 +1995,8 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 
 	// a Subrect decal is the $Pos/$Size piece of the sheet its $Material names, and that sheet has the blend keys
 	std::string sheetText;
-	std::optional<kvpp::KV1<std::string_view>> sheet;
-	if ( sourcepp::string::iequals( kv1[0].getKey(), "subrect" ) ) {
+	std::optional<kv1::KV1> sheet;
+	if ( kv1::iequals( kv1[0].getKey(), "subrect" ) ) {
 		if ( auto& material = kv1[0]["$material"] )
 			if ( ArchiveFile* sheetFile = GlobalFileSystem().openFile( std::format( "materials/{}.vmt", vmt_textureName( material.getValue() ) ).c_str() ) ) {
 				ScopedArchiveBuffer sheetBuffer( *sheetFile );
@@ -2025,7 +2025,7 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 	};
 	const auto vmtOn = [&]( const char* key ){
 		const auto v = vmtValue( key );
-		return v && ( sourcepp::string::iequals( *v, "true" ) || std::atof( v->c_str() ) != 0 );
+		return v && ( kv1::iequals( *v, "true" ) || std::atof( v->c_str() ) != 0 );
 	};
 	const std::string_view vmtShader = sheet ? ( *sheet )[0].getKey() : kv1[0].getKey();
 
@@ -2045,16 +2045,16 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 		const auto alpha = vmtValue( "$alpha" );
 		shaderTemplate->m_fTrans = alpha ? std::atof( alpha->c_str() ) : 1;
 		shaderTemplate->m_nFlags |= QER_TRANS;
-	} else if ( sourcepp::string::iequals( vmtShader, "decalmodulate" ) ) {
+	} else if ( kv1::iequals( vmtShader, "decalmodulate" ) ) {
 		// result = surface * texture * 2: mid grey leaves the surface as it is; the texture alpha cuts the shape out, as
 		// the game's DecalModulate alpha-tests it (> 0) rather than fading by it
 		shaderTemplate->m_vmtBlend = ShaderTemplate::eBlendModulate2x;
 		shaderTemplate->m_AlphaFunc = IShader::eGreater;
 		shaderTemplate->m_AlphaRef = 0;
 		shaderTemplate->m_nFlags |= QER_TRANS | QER_ALPHATEST;
-	} else if ( sourcepp::string::iequals( vmtShader, "spritecard" ) ) { // particles blend by their texture alpha
+	} else if ( kv1::iequals( vmtShader, "spritecard" ) ) { // particles blend by their texture alpha
 		shaderTemplate->m_nFlags |= QER_TRANS;
-	} else if ( sourcepp::string::iequals( vmtShader, "sprite" ) ) {
+	} else if ( kv1::iequals( vmtShader, "sprite" ) ) {
 		// editor sprites (env_cubemap, info_target...) rely on the texture alpha without $translucent
 		shaderTemplate->m_AlphaFunc = IShader::eGEqual;
 		shaderTemplate->m_AlphaRef = 0.5;
@@ -2079,7 +2079,7 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 	// With a $refracttexture and GLSL the renderer draws it per pixel instead (WaterProgram): the view behind refracted,
 	// the sky reflected, from "refraction", "reflecttint" and "fogrange"
 	// ponytail: without those, 64 units of water stand for the depth under each pixel, a light grey for what it mirrors
-	if ( sourcepp::string::iequals( vmtShader, "water" ) ) {
+	if ( kv1::iequals( vmtShader, "water" ) ) {
 		float fog[3] = { 0.3f, 0.45f, 0.6f }, reflect[3] = { 1, 1, 1 }, refract[3] = { 1, 1, 1 };
 		vmtColour( "$fogcolor", fog );
 		vmtColour( "$reflecttint", reflect );
@@ -2176,17 +2176,17 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 				auto& e = proxy[key];
 				return e ? std::string( e.getValue() ) : std::string();
 			};
-			if ( sourcepp::string::iequals( proxy.getKey(), "texturescroll" ) && sourcepp::string::iequals( value( "texturescrollvar" ), "$basetexturetransform" ) ) {
+			if ( kv1::iequals( proxy.getKey(), "texturescroll" ) && kv1::iequals( value( "texturescrollvar" ), "$basetexturetransform" ) ) {
 				shaderTemplate->m_scroll[0] = std::atof( value( "texturescrollrate" ).c_str() );
 				shaderTemplate->m_scroll[1] = std::atof( value( "texturescrollangle" ).c_str() );
 				const std::string scale = value( "texturescale" );
 				shaderTemplate->m_scroll[2] = scale.empty() ? 1 : std::atof( scale.c_str() );
 			}
-			if ( sourcepp::string::iequals( proxy.getKey(), "animatedtexture" ) && sourcepp::string::iequals( value( "animatedtexturevar" ), shaderTemplate->m_waterShade ? "$normalmap" : "$basetexture" ) ) {
+			if ( kv1::iequals( proxy.getKey(), "animatedtexture" ) && kv1::iequals( value( "animatedtexturevar" ), shaderTemplate->m_waterShade ? "$normalmap" : "$basetexture" ) ) {
 				const std::string rate = value( "animatedtextureframerate" );
 				shaderTemplate->m_frameRate = rate.empty() ? 15 : std::max( 0.0, std::atof( rate.c_str() ) ); // the proxy's default: 15 fps
 			}
-			if ( shaderTemplate->m_waterShade && sourcepp::string::iequals( proxy.getKey(), "texturescroll" ) && sourcepp::string::iequals( value( "texturescrollvar" ), "$bumptransform" ) ) {
+			if ( shaderTemplate->m_waterShade && kv1::iequals( proxy.getKey(), "texturescroll" ) && kv1::iequals( value( "texturescrollvar" ), "$bumptransform" ) ) {
 				shaderTemplate->m_scroll[0] = std::atof( value( "texturescrollrate" ).c_str() );
 				shaderTemplate->m_scroll[1] = std::atof( value( "texturescrollangle" ).c_str() );
 				shaderTemplate->m_scroll[2] = 1;
@@ -2244,7 +2244,7 @@ void ParseSourceShaderFile( ArchiveFile* file, const char* filename ){
 					std::copy_n( s, 2, shaderTemplate->m_blendScales[layer] );
 			}
 		}
-		shaderTemplate->m_multiBlend = sourcepp::string::iequals( kv1[0].getKey(), "lightmapped_4wayblend" );
+		shaderTemplate->m_multiBlend = kv1::iequals( kv1[0].getKey(), "lightmapped_4wayblend" );
 	}
 
 	if ( kv1[0]["%compiledetail"] ) {

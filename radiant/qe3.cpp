@@ -61,11 +61,9 @@
 #include "os/dir.h"
 
 #include <fstream>
-#include <kvpp/kvpp.h>
-#include <steampp/steampp.h>
+#include "kv1.h"
 
 QEGlobals_t g_qeglobals;
-static steampp::Steam g_steam{};
 
 
 #include <QProcess>
@@ -118,7 +116,7 @@ void QE_InitVFS(){
 			std::ifstream gameinfoFile(gameinfoPath);
 			std::stringstream gameinfoString;
 			gameinfoString << gameinfoFile.rdbuf();
-			kvpp::KV1 kv1(gameinfoString.str());
+			kv1::KV1 kv1(gameinfoString.str());
 			globalOutputStream() << "gameinfo.txt found" << '\n';
 			// dig down into it
 			const auto& GameInfo = kv1["GameInfo"];
@@ -156,16 +154,10 @@ void QE_InitVFS(){
 									ptr += string_length("|gameinfo_path|");
 									tempPath = std::format("{}{}/{}", globalRoot, gamename, ptr);
 								} else if( string_equal_prefix_nocase( ptr, "|appid_" ) ) {
-									ptr += string_length("|appid_");
-									size_t pos = 0;
-									steampp::AppID app = std::stoi(ptr, &pos);
-									ptr += pos + 1;
-									if (g_steam.isAppInstalled(app)) {
-										tempPath = std::format("{}/{}", g_steam.getAppInstallDir(app).string(), ptr);
-									} else {
-										globalWarningStream() << "Steam AppID " << app << " is not installed" << '\n';
-										tempPath = std::format("{}{}", globalRoot, ptr);
-									}
+									ptr += string_length("|appid_"); // another Steam game's folder: not looked up, Black Mesa's gameinfo has none
+									const char* rest = strchr( ptr, '|' );
+									globalWarningStream() << "gameinfo.txt: |appid_" << ptr << " is not supported; read from the game folder" << '\n';
+									tempPath = std::format("{}{}", globalRoot, rest ? rest + 1 : ptr);
 								} else {
 									tempPath = std::format("{}{}", globalRoot, ptr);
 								}
@@ -221,39 +213,6 @@ void QE_InitVFS(){
 			}
 		} else {
 			globalWarningStream() << "gameinfo.txt not found" << '\n';
-		}
-	}
-
-	// read fteqw fmf file
-	if ( !string_empty( g_pGameDescription->getKeyValue( "fteqw_fmf" ) ) ) {
-		std::filesystem::path fmfPath = globalRoot;
-		fmfPath /= g_pGameDescription->getKeyValue( "fteqw_fmf" );
-		if ( std::filesystem::exists( fmfPath ) ) {
-			std::ifstream fmfFile( fmfPath );
-			std::string line;
-			while ( std::getline( fmfFile, line ) ) {
-				StringTokeniser tokeniser( line.c_str() );
-				const char* token = tokeniser.getToken();
-				if ( string_equal_nocase( token, "basegame" ) || string_equal_nocase( token, "gamedir" ) ) {
-					token = tokeniser.getToken();
-					if ( !string_empty( token ) ) {
-						if ( string_equal_prefix_nocase( token, "steam:" ) ) {
-							token += string_length( "steam:" );
-							auto libraryDirs = g_steam.getLibraryDirs();
-							for ( const auto& libraryDir : libraryDirs ) {
-								std::filesystem::path libraryPath = libraryDir / token;
-								if ( std::filesystem::exists( libraryPath ) ) {
-									paths_push( str( libraryPath.string().c_str(), '/' ) );
-								}
-							}
-						} else {
-							paths_push( str( globalRoot, token, '/' ) );
-						}
-					}
-				}
-			}
-		} else {
-			globalWarningStream() << g_pGameDescription->getKeyValue( "fteqw_fmf" ) << " not found" << '\n';
 		}
 	}
 

@@ -14,7 +14,7 @@
 #include "gtkmisc.h"
 #include "stream/stringstream.h"
 
-#include <kvpp/kvpp.h>
+#include "kv1.h"
 #include <algorithm>
 #include <array>
 #include <format>
@@ -49,7 +49,7 @@ std::vector<float> floats( std::string_view text ){
 }
 
 // one element's children as KeyValues text, as the VMF module writes them
-void appendText( const kvpp::KV1ElementReadable<>& elem, std::string& text ){
+void appendText( const kv1::Element& elem, std::string& text ){
 	for ( const auto& child : elem ) {
 		if ( child.getChildCount() > 0 ) {
 			text += std::format( "\"{}\"\n{{\n", child.getKey() );
@@ -67,14 +67,14 @@ const char* const c_known[] = { "power", "startposition", "flags", "elevation", 
 	"multiblend_color_0", "multiblend_color_1", "multiblend_color_2", "multiblend_color_3" };
 
 bool known( std::string_view key ){
-	return std::ranges::any_of( c_known, [&]( const char* k ){ return sourcepp::string::iequals( key, k ); } );
+	return std::ranges::any_of( c_known, [&]( const char* k ){ return kv1::iequals( key, k ); } );
 }
 }
 
 bool Disp_read( const char* extra, const DoubleVector3* now, DispInfo& disp, std::string* rest ){
 	if ( std::strstr( extra, "dispinfo" ) == nullptr )
 		return false;
-	const kvpp::KV1 kv( extra );
+	const kv1::KV1 kv( extra );
 	if ( !kv.hasChild( "dispinfo" ) )
 		return false;
 	const auto& info = kv["dispinfo"];
@@ -172,7 +172,7 @@ bool Disp_read( const char* extra, const DoubleVector3* now, DispInfo& disp, std
 	if ( rest != nullptr ) {
 		rest->clear();
 		for ( const auto& child : kv ) {
-			if ( sourcepp::string::iequals( child.getKey(), "plane" ) || sourcepp::string::iequals( child.getKey(), "dispinfo" ) )
+			if ( kv1::iequals( child.getKey(), "plane" ) || kv1::iequals( child.getKey(), "dispinfo" ) )
 				continue;
 			if ( child.getChildCount() > 0 ) {
 				*rest += std::format( "\"{}\"\n{{\n", child.getKey() );
@@ -748,9 +748,9 @@ void Disp_create( int power ){
 		// the side's other keys stay
 		std::string rest;
 		{
-			const kvpp::KV1 kv( face->m_extra.c_str() );
+			const kv1::KV1 kv( face->m_extra.c_str() );
 			for ( const auto& child : kv )
-				if ( child.getChildCount() == 0 && !sourcepp::string::iequals( child.getKey(), "plane" ) )
+				if ( child.getChildCount() == 0 && !kv1::iequals( child.getKey(), "plane" ) )
 					rest += std::format( "\"{}\" \"{}\"\n", child.getKey(), child.getValue() );
 		}
 		std::vector<Vector3> points;

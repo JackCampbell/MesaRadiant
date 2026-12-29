@@ -44,7 +44,7 @@
 #include "nameable.h"
 #include "math/vector.h"
 
-#include <kvpp/kvpp.h>
+#include "kv1.h"
 
 #include <format>
 #include <functional>
@@ -58,7 +58,7 @@
 static int g_maxSideId = 0;
 
 // KeyValues text of an element's children, quoted, blocks nested
-static void vmf_appendText( const kvpp::KV1ElementReadable<>& elem, std::string& text ){
+static void vmf_appendText( const kv1::Element& elem, std::string& text ){
 	for ( const auto& child : elem ) {
 		if ( child.getChildCount() > 0 ) {
 			text += std::format( "\"{}\"\n{{\n", child.getKey() );
@@ -71,14 +71,14 @@ static void vmf_appendText( const kvpp::KV1ElementReadable<>& elem, std::string&
 	}
 }
 // one element (key and block) as KeyValues text
-static std::string vmf_text( const kvpp::KV1ElementReadable<>& elem ){
+static std::string vmf_text( const kv1::Element& elem ){
 	std::string text = std::format( "\"{}\"\n{{\n", elem.getKey() );
 	vmf_appendText( elem, text );
 	return text + "}\n";
 }
 // what a side has beyond what radiant's brush keeps: dispinfo, smoothing_groups...; with the plane, to move dispinfo's
 // startposition along when the brush is moved
-static std::string vmf_sideExtra( const kvpp::KV1ElementReadable<>& side ){
+static std::string vmf_sideExtra( const kv1::Element& side ){
 	std::string text;
 	for ( const auto& child : side ) {
 		const auto key = child.getKey();
@@ -96,7 +96,7 @@ static std::string vmf_sideExtra( const kvpp::KV1ElementReadable<>& side ){
 	return text;
 }
 // copies a read element's children under a written one
-static void vmf_copy( const kvpp::KV1ElementReadable<>& from, kvpp::KV1ElementWritable<std::string>& to ){
+static void vmf_copy( const kv1::Element& from, kv1::WritableElement& to ){
 	for ( const auto& child : from ) {
 		auto& copy = to.addChild( child.getKey(), child.getValue() );
 		vmf_copy( child, copy );
@@ -104,7 +104,7 @@ static void vmf_copy( const kvpp::KV1ElementReadable<>& from, kvpp::KV1ElementWr
 }
 // an object's editor{} block as KeyValues text without the visgroupid that becomes its layer: the rest (other visgroups,
 // Hammer group, color, comments...) is written back; sets the layer
-static std::string vmf_editorKept( const kvpp::KV1ElementReadable<>& editor, Layer*& layer, const std::function<Layer*( int32_t )>& fromId ){
+static std::string vmf_editorKept( const kv1::Element& editor, Layer*& layer, const std::function<Layer*( int32_t )>& fromId ){
 	std::string text = "\"editor\"\n{\n";
 	for ( const auto& child : editor ) {
 		if ( !layer && string_equal_nocase( std::string( child.getKey() ).c_str(), "visgroupid" ) && ( layer = fromId( child.getValue<int32_t>() ) ) )
@@ -117,10 +117,10 @@ static std::string vmf_editorKept( const kvpp::KV1ElementReadable<>& editor, Lay
 static std::set<int> g_visgroupIds;
 // writes back what the node kept (vmf_editorKept, blocks): editor{} gets the node's layer as its visgroup and keeps
 // the other visgroups still written; a shown node is shown in its visgroups. Nodes without one get one when in a visgroup
-static void vmf_writeKept( const scene::Node& node, kvpp::KV1ElementWritable<std::string>& parent, bool withEditor = true ){
+static void vmf_writeKept( const scene::Node& node, kv1::WritableElement& parent, bool withEditor = true ){
 	const int layerId = node.m_layer ? node.m_layer->m_mapId : 0;
 	const bool shown = !node.excluded( scene::Node::eHidden );
-	const auto writeEditor = [&]( const kvpp::KV1ElementReadable<>* kept ){
+	const auto writeEditor = [&]( const kv1::Element* kept ){
 		auto& editor = parent.addChild( "editor" );
 		if ( layerId > 0 )
 			editor.addChild( "visgroupid", layerId );
@@ -149,7 +149,7 @@ static void vmf_writeKept( const scene::Node& node, kvpp::KV1ElementWritable<std
 	};
 	bool editorWritten = false;
 	if ( !node.m_mapFormatData.empty() ) {
-		const kvpp::KV1 kept( node.m_mapFormatData );
+		const kv1::KV1 kept( node.m_mapFormatData );
 		for ( const auto& block : kept ) {
 			if ( string_equal_nocase( std::string( block.getKey() ).c_str(), "editor" ) ) {
 				writeEditor( &block );
@@ -171,8 +171,8 @@ static bool vmf_plane( const char* text, Vector3 p[3] ){
 // displacement at, moves with the plane points from where they were read to where they are now
 // ponytail: follows the 3 plane points (exact for moves and rotations); faces whose plane points get recomputed
 // (clipper, vertex editing) can start at another corner, then storing the start corner on the face is the fix
-static void vmf_writeSideExtra( const char* extra, const Vector3 plane[3], kvpp::KV1ElementWritable<std::string>& side ){
-	const kvpp::KV1 kv( extra );
+static void vmf_writeSideExtra( const char* extra, const Vector3 plane[3], kv1::WritableElement& side ){
+	const kv1::KV1 kv( extra );
 	if ( !kv.hasChild( "smoothing_groups" ) )
 		side["smoothing_groups"] = 0;
 	Vector3 was[3];
@@ -263,7 +263,7 @@ public:
 		m_layers.m_currentLayer = &m_layers.m_children.front();
 	}
 	// visgroups nest: a layer's parent index is its parent's place in the flat list construct_tree() links
-	bool read_layers( const kvpp::KV1ElementReadable<std::string_view>& visgroups, int parentIndex = LAYERIDXPARENT ){
+	bool read_layers( const kv1::Element& visgroups, int parentIndex = LAYERIDXPARENT ){
 		for ( const auto& visgroup : visgroups ) {
 			if ( !string_equal_nocase( std::string( visgroup.getKey() ).c_str(), "visgroup" ) )
 				continue;
@@ -343,20 +343,20 @@ public:
 			kv1Data.append(buffer, len);
 		}
 
-		kvpp::KV1 kv1(kv1Data);
+		kv1::KV1 kv1(kv1Data);
 
 		LayersParser layersParser( root );
 
 		const std::function<Layer*( int32_t )> fromId = [&]( int32_t id ){ return layersParser.from_visgroupid( id ); };
 		// Hammer hides an object of a hidden visgroup by its editor{} visgroupshown (or visgroupautoshown) "0"
-		const auto editorHidden = []( const kvpp::KV1ElementReadable<>& editor ){
+		const auto editorHidden = []( const kv1::Element& editor ){
 			for ( const char* key : { "visgroupshown", "visgroupautoshown" } )
 				if ( editor.hasChild( key ) && editor[key].getValue() == "0" )
 					return true;
 			return false;
 		};
 		// one solid: its sides go through radiant's Valve 220 brush importer
-		const auto readSolid = [&]( const kvpp::KV1ElementReadable<>& e, scene::Node& entity, bool hidden ){
+		const auto readSolid = [&]( const kv1::Element& e, scene::Node& entity, bool hidden ){
 			// Hammer saves its cordon walls into the map while cordoning, marked cordonsolid, and drops them when reading
 			if ( e.hasChild( "editor" ) && e["editor"].hasChild( "cordonsolid" ) && e["editor"]["cordonsolid"].getValue() == "1" )
 				return;
@@ -413,8 +413,8 @@ public:
 			}
 		};
 		// world or entity; hidden{} blocks hold hidden ones, and hidden solids inside visible ones
-		const auto readEntity = [&]( const kvpp::KV1ElementReadable<>& elem, bool hidden ){
-			const auto isSolid = []( const kvpp::KV1ElementReadable<>& e ){
+		const auto readEntity = [&]( const kv1::Element& elem, bool hidden ){
+			const auto isSolid = []( const kv1::Element& e ){
 				return string_equal_nocase( e.getKey().data(), "solid" ) && e.hasChild( "side" );
 			};
 			bool hasSolids = false;
@@ -509,9 +509,9 @@ public:
 	class MapVMFWriteKeyValue : public Entity::Visitor
 	{
 		int64_t& m_childID;
-		kvpp::KV1ElementWritable<std::string>& m_element;
+		kv1::WritableElement& m_element;
 	public:
-		MapVMFWriteKeyValue( kvpp::KV1ElementWritable<std::string>& element, int64_t& childID ) : m_childID( childID ), m_element( element ) {
+		MapVMFWriteKeyValue( kv1::WritableElement& element, int64_t& childID ) : m_childID( childID ), m_element( element ) {
 			m_element["id"] = m_childID++;
 		}
 		void visit( const char* key, const char* value ) override {
@@ -535,9 +535,9 @@ static void vmf_writeDefaults( Entity& entity, Writer& writer ){
 
 class MapVMFWriteOutput : public Entity::OutputVisitor
 	{
-		kvpp::KV1ElementWritable<std::string>& m_element;
+		kv1::WritableElement& m_element;
 	public:
-		MapVMFWriteOutput( kvpp::KV1ElementWritable<std::string>& element ) : m_element( element ) {
+		MapVMFWriteOutput( kv1::WritableElement& element ) : m_element( element ) {
 		}
 		void visit( EntityOutput* output ) override {
 			m_element["connections"].addChild( output->key(), output->value() );
@@ -550,9 +550,9 @@ class MapVMFWriteOutput : public Entity::OutputVisitor
 		mutable int64_t m_childIndex;
 		mutable bool m_entityHidden = false; // the entity being written went in a hidden{} block
 		int64_t m_worldIndex;
-		kvpp::KV1Writer<std::string>& m_writer;
+		kv1::Writer& m_writer;
 	public:
-		MapVMFWalker( kvpp::KV1Writer<std::string>& writer, int64_t worldIndex ) : m_childID( 1 ), m_childIndex( worldIndex ), m_worldIndex( worldIndex ), m_writer( writer ) {
+		MapVMFWalker( kv1::Writer& writer, int64_t worldIndex ) : m_childID( 1 ), m_childIndex( worldIndex ), m_worldIndex( worldIndex ), m_writer( writer ) {
 		}
 		class MapVMFTokenWriter : public TokenWriter
 		{
@@ -581,7 +581,7 @@ class MapVMFWriteOutput : public Entity::OutputVisitor
 			virtual void writeFloat( double f ) {
 				m_lines.back().append( std::format( "{} ", f ) );
 			}
-			void forEachLine( kvpp::KV1ElementWritable<std::string>& solid, std::function<void(std::string& line, kvpp::KV1ElementWritable<std::string>& side)> func ) {
+			void forEachLine( kv1::WritableElement& solid, std::function<void(std::string& line, kv1::WritableElement& side)> func ) {
 				for ( auto line : m_lines ) {
 					if ( line[0] == '(' ) {
 						func( line, solid.addChild("side") );
@@ -589,7 +589,7 @@ class MapVMFWriteOutput : public Entity::OutputVisitor
 				}
 			}
 		};
-		void writeSolid( scene::Node& node, kvpp::KV1ElementWritable<std::string>& solid ) const {
+		void writeSolid( scene::Node& node, kv1::WritableElement& solid ) const {
 			solid["id"] = m_childID++;
 
 			MapExporter* exporter = Node_getMapExporter( node );
@@ -616,7 +616,7 @@ class MapVMFWriteOutput : public Entity::OutputVisitor
 			} ) );
 			GlobalBrushCreator().Brush_setFaceIds( node, ids.data(), ids.size() ); // same ids on the next save
 			std::size_t sideIndex = 0;
-			writer.forEachLine( solid, [&]( std::string& line, kvpp::KV1ElementWritable<std::string>& side ){
+			writer.forEachLine( solid, [&]( std::string& line, kv1::WritableElement& side ){
 				double points[3][3];
 				double uaxis[4];
 				double vaxis[4];
@@ -691,7 +691,7 @@ class MapVMFWriteOutput : public Entity::OutputVisitor
 		// FIXME: should this be hardcoded?
 		GlobalBrushCreator().toggleFormat(eBrushTypeValveSource);
 
-		kvpp::KV1Writer writer;
+		kv1::Writer writer;
 
 		// make up some shit
 		writer["versioninfo"]["editorextension"] = "wiferadiant"; // strata checks this
@@ -717,7 +717,7 @@ class MapVMFWriteOutput : public Entity::OutputVisitor
 				layer->m_mapId = g_visgroupIds.empty() ? 1 : *g_visgroupIds.rbegin() + 1;
 				g_visgroupIds.insert( layer->m_mapId );
 			}
-			std::function<void( Layer&, kvpp::KV1ElementWritable<std::string>& )> writeLayers = [&]( Layer& layer, kvpp::KV1ElementWritable<std::string>& parent ){
+			std::function<void( Layer&, kv1::WritableElement& )> writeLayers = [&]( Layer& layer, kv1::WritableElement& parent ){
 				for ( Layer& child : layer.m_children ) {
 					if ( &child == defaultLayer ) {
 						writeLayers( child, parent );
@@ -751,7 +751,7 @@ class MapVMFWriteOutput : public Entity::OutputVisitor
 		// cordons as read; radiant's region isn't written
 		const Layers* layers = Node_getLayers( root );
 		if ( layers && !layers->m_mapFormatData.empty() ) {
-			const kvpp::KV1 cordons( layers->m_mapFormatData );
+			const kv1::KV1 cordons( layers->m_mapFormatData );
 			for ( const auto& cordon : cordons )
 				vmf_copy( cordon, writer.addChild( cordon.getKey(), cordon.getValue() ) );
 		}

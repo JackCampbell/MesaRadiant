@@ -53,26 +53,6 @@ set(SOURCEPP_VTFPP_SUPPORT_QOI OFF CACHE BOOL "" FORCE)
 set(SOURCEPP_VTFPP_SUPPORT_WEBP OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(sourcepp)
 
-# ericw-tools
-
-if(WRMAP_WITH_ERICWTOOLS)
-	FetchContent_Declare(
-		ericw-tools
-		GIT_REPOSITORY "https://github.com/ericwa/ericw-tools.git"
-		GIT_TAG "2.0.0-alpha11"
-		EXCLUDE_FROM_ALL
-		OVERRIDE_FIND_PACKAGE
-		GIT_SHALLOW TRUE
-		GIT_PROGRESS TRUE
-	)
-	set(DISABLE_TESTS ON CACHE BOOL "")
-	set(DISABLE_DOCS ON CACHE BOOL "")
-	set(ENABLE_LIGHTPREVIEW OFF CACHE BOOL "")
-	set(SKIP_TBB_INSTALL ON CACHE BOOL "")
-	set(SKIP_EMBREE_INSTALL ON CACHE BOOL "")
-	FetchContent_MakeAvailable(ericw-tools)
-endif()
-
 # pugixml
 
 FetchContent_Declare(
