@@ -33,10 +33,10 @@
 
 #include "model.h"
 
-#include <mdlpp/mdlpp.h>
+#include "studiomodel.h"
 #include <set>
 
-static std::string findMaterialPath( std::vector<std::string>& paths, std::string& name ) {
+static std::string findMaterialPath( const std::vector<std::string>& paths, const std::string& name ) {
 	std::string material = "";
 	for ( auto path : paths ) {
 		std::string filename = std::format("materials/{}{}.vmt", path, name);
@@ -77,7 +77,7 @@ static Mat34 mat34_multiplied( const Mat34& a, const Mat34& b ){
 }
 
 // Source QuaternionMatrix; quat is x y z w
-static Mat34 mat34_for_bone( const sourcepp::math::Quat& q, const Vector3& p ){
+static Mat34 mat34_for_bone( const studio::Quat& q, const Vector3& p ){
 	const float x = q[0], y = q[1], z = q[2], w = q[3];
 	return {{
 		{ 1 - 2 * y * y - 2 * z * z, 2 * x * y - 2 * w * z, 2 * x * z + 2 * w * y, p[0] },
@@ -87,7 +87,7 @@ static Mat34 mat34_for_bone( const sourcepp::math::Quat& q, const Vector3& p ){
 }
 
 // Source AngleQuaternion( RadianEuler ): x = roll, y = pitch, z = yaw
-static sourcepp::math::Quat quat_for_radian_euler( const Vector3& e ){
+static studio::Quat quat_for_radian_euler( const Vector3& e ){
 	const float sr = std::sin( e[0] * 0.5f ), cr = std::cos( e[0] * 0.5f );
 	const float sp = std::sin( e[1] * 0.5f ), cp = std::cos( e[1] * 0.5f );
 	const float sy = std::sin( e[2] * 0.5f ), cy = std::cos( e[2] * 0.5f );
@@ -95,34 +95,33 @@ static sourcepp::math::Quat quat_for_radian_euler( const Vector3& e ){
 }
 
 // Source QuaternionMult, QuaternionScale and a blend toward q by w (mathlib), for layered sequences
-static sourcepp::math::Quat quat_mult( const sourcepp::math::Quat& p, const sourcepp::math::Quat& q ){
+static studio::Quat quat_mult( const studio::Quat& p, const studio::Quat& q ){
 	return { p[0] * q[3] + p[3] * q[0] + p[1] * q[2] - p[2] * q[1],
 	         p[1] * q[3] + p[3] * q[1] + p[2] * q[0] - p[0] * q[2],
 	         p[2] * q[3] + p[3] * q[2] + p[0] * q[1] - p[1] * q[0],
 	         p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2] };
 }
-static sourcepp::math::Quat quat_normalised( sourcepp::math::Quat q ){
+static studio::Quat quat_normalised( studio::Quat q ){
 	const float l = std::sqrt( q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] );
 	if ( l > 0 )
 		for ( int i = 0; i < 4; ++i )
 			q[i] /= l;
 	return q;
 }
-static sourcepp::math::Quat quat_scaled( const sourcepp::math::Quat& p, float t ){ // the rotation p, t of the way from none
+static studio::Quat quat_scaled( const studio::Quat& p, float t ){ // the rotation p, t of the way from none
 	const float sinom = std::min( std::sqrt( p[0] * p[0] + p[1] * p[1] + p[2] * p[2] ), 1.f );
 	const float sinsom = std::sin( std::asin( sinom ) * t );
 	const float k = sinsom / ( sinom + 1e-7f ), r = std::sqrt( std::max( 1 - sinsom * sinsom, 0.f ) );
 	return { p[0] * k, p[1] * k, p[2] * k, p[3] < 0 ? -r : r };
 }
-static sourcepp::math::Quat quat_blended( const sourcepp::math::Quat& a, sourcepp::math::Quat b, float w ){ // ponytail: nlerp, not Source's slerp
+static studio::Quat quat_blended( const studio::Quat& a, studio::Quat b, float w ){ // ponytail: nlerp, not Source's slerp
 	if ( a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] < 0 )
 		for ( int i = 0; i < 4; ++i )
 			b[i] = -b[i];
 	return quat_normalised( { a[0] + ( b[0] - a[0] ) * w, a[1] + ( b[1] - a[1] ) * w, a[2] + ( b[2] - a[2] ) * w, a[3] + ( b[3] - a[3] ) * w } );
 }
 
-// Source Vector48 is three IEEE half floats; mdlpp's Vec3Compressed48::decompress() reads them as
-// normalized ints, squashing every RAW_POS bone into [-1, 1] (collapsed npc_human_scientist)
+// Source Vector48 is three IEEE half floats
 static float half_to_float( uint16_t h ){
 	const int e = ( h >> 10 ) & 0x1f, m = h & 0x3ff;
 	const float v = e == 0 ? std::ldexp( float( m ), -24 )
@@ -131,9 +130,32 @@ static float half_to_float( uint16_t h ){
 	return ( h & 0x8000 ) ? -v : v;
 }
 
-// value at `frame` of each RLE stream that mdlpp concatenated into `data`, mirroring its reader;
+// mstudioanimvalue_t: a span header (valid, total) or a value
+union AnimValue {
+	struct { uint8_t valid, total; } num;
+	int16_t value;
+};
+
+// Source Quaternion48/64: (v - half) / (half + 0.5), w from the remainder and its sign bit
+static studio::Quat quat48( const uint8_t* b ){
+	uint16_t x, y, zw;
+	std::memcpy( &x, b, 2 ), std::memcpy( &y, b + 2, 2 ), std::memcpy( &zw, b + 4, 2 );
+	const float fx = ( x - 32768.f ) / 32768.f, fy = ( y - 32768.f ) / 32768.f, fz = ( ( zw & 0x7fff ) - 16384.f ) / 16384.f;
+	const float fw = std::sqrt( std::max( 0.f, 1 - fx * fx - fy * fy - fz * fz ) );
+	return { fx, fy, fz, zw & 0x8000 ? -fw : fw };
+}
+static studio::Quat quat64( const uint8_t* b ){
+	uint64_t v;
+	std::memcpy( &v, b, 8 );
+	const double fx = ( double( v & 0x1fffff ) - 1048576.0 ) / 1048576.5, fy = ( double( ( v >> 21 ) & 0x1fffff ) - 1048576.0 ) / 1048576.5,
+	             fz = ( double( ( v >> 42 ) & 0x1fffff ) - 1048576.0 ) / 1048576.5;
+	const double fw = std::sqrt( std::max( 0.0, 1 - fx * fx - fy * fy - fz * fz ) );
+	return { float( fx ), float( fy ), float( fz ), float( v >> 63 ? -fw : fw ) };
+}
+
+// value at `frame` of each RLE stream concatenated into `data`;
 // a span holds `valid` values for `total` frames, frames past the last valid value repeat it (Source ExtractAnimValue)
-static std::vector<int16_t> rle_frameValues( const std::vector<mdlpp::AnimValue>& data, int frameCount, int streams, int frame ){
+static std::vector<int16_t> rle_frameValues( const std::vector<AnimValue>& data, int frameCount, int streams, int frame ){
 	std::vector<int16_t> out;
 	std::size_t i = 0;
 	for ( int s = 0; s < streams; ++s ) {
@@ -158,21 +180,30 @@ static std::vector<int16_t> rle_frameValues( const std::vector<mdlpp::AnimValue>
 	return out;
 }
 
-using BoneAnims = std::vector<mdlpp::MDL::AnimBoneData>;
+// one bone's data in an animation (mstudioanim_t)
+struct AnimBone {
+	enum { FLAG_RAW_POS = 1, FLAG_RAW_ROT = 2, FLAG_ANIM_POS = 4, FLAG_ANIM_ROT = 8, FLAG_DELTA = 16, FLAG_RAW_ROT2 = 32 };
+	uint8_t bone, flags;
+	std::optional<studio::Quat> staticRotation;
+	std::optional<std::array<uint16_t, 3>> staticPosition;
+	std::optional<std::array<int16_t, 3>> animRotationPtr, animPositionPtr;
+	std::vector<AnimValue> animRotationData, animPositionData;
+};
+using BoneAnims = std::vector<AnimBone>;
 
 // mstudioanim_t chain at `pos` (bone, flags, next offset, static rot/pos, value pointers to RLE streams),
-// for data mdlpp does not read: external .ani blocks and animation sections
+// in the .mdl, a section of it or an .ani block
 static BoneAnims parseAnimChain( const std::vector<std::byte>& buf, std::size_t pos, int frames ){
-	using Bone = mdlpp::MDL::AnimBoneData;
+	using Bone = AnimBone;
 	const auto read = [&]( std::size_t at, auto& value ){
 		if ( at + sizeof( value ) > buf.size() )
 			return false;
 		std::memcpy( &value, buf.data() + at, sizeof( value ) );
 		return true;
 	};
-	const auto readRLE = [&]( std::size_t at, std::vector<mdlpp::AnimValue>& out ){ // as mdlpp readAnimValueRLE
+	const auto readRLE = [&]( std::size_t at, std::vector<AnimValue>& out ){
 		int covered = 0;
-		mdlpp::AnimValue value;
+		AnimValue value;
 		while ( covered < frames && read( at, value ) ) {
 			at += 2;
 			out.push_back( value );
@@ -192,22 +223,22 @@ static BoneAnims parseAnimChain( const std::vector<std::byte>& buf, std::size_t 
 			break;
 		Bone& ba = chain.emplace_back();
 		ba.bone = bone;
-		ba.flags = Bone::Flags( flags );
+		ba.flags = flags;
 		std::size_t at = pos + 4;
 		if ( flags & Bone::FLAG_RAW_ROT2 ) {
-			sourcepp::math::QuatCompressed64 q;
-			read( at, q );
-			ba.staticRotation = q;
+			std::array<uint8_t, 8> q;
+			if ( read( at, q ) )
+				ba.staticRotation = quat64( q.data() );
 			at += 8;
 		}
 		else if ( flags & Bone::FLAG_RAW_ROT ) {
-			sourcepp::math::QuatCompressed48 q;
-			read( at, q );
-			ba.staticRotation = q;
+			std::array<uint8_t, 6> q;
+			if ( read( at, q ) )
+				ba.staticRotation = quat48( q.data() );
 			at += 6;
 		}
 		if ( flags & Bone::FLAG_RAW_POS ) {
-			sourcepp::math::Vec3Compressed48 v;
+			std::array<uint16_t, 3> v;
 			read( at, v );
 			ba.staticPosition = v;
 			at += 6;
@@ -216,7 +247,7 @@ static BoneAnims parseAnimChain( const std::vector<std::byte>& buf, std::size_t 
 		                                         std::tuple( Bone::FLAG_ANIM_POS, &ba.animPositionPtr, &ba.animPositionData ) } ) {
 			if ( !( flags & flag ) )
 				continue;
-			mdlpp::AnimValuePtr offsets;
+			std::array<int16_t, 3> offsets;
 			read( at, offsets );
 			*ptr = offsets;
 			for ( int c = 0; c < 3; ++c )
@@ -232,7 +263,7 @@ static BoneAnims parseAnimChain( const std::vector<std::byte>& buf, std::size_t 
 }
 
 // animation played by a sequence: its first blend entry
-static int sequenceAnimation( const mdlpp::MDL::MDL& mdl, int sequence ){
+static int sequenceAnimation( const studio::Model& mdl, int sequence ){
 	const auto& sequences = mdl.sequences;
 	if ( sequence < 0 || std::size_t( sequence ) >= sequences.size() || sequences[sequence].animIndices.empty() )
 		return mdl.animations.empty() ? -1 : 0;
@@ -243,24 +274,22 @@ static int sequenceAnimation( const mdlpp::MDL::MDL& mdl, int sequence ){
 // one animation frame's bones into rot/pos, indexed by the base model's bones (boneMap maps the animation's to them):
 // weight < 0 replaces them (delta data skipped, it isn't a pose); else delta data is added by weight, as Source's
 // SlerpBones does for a delta sequence (post: q * (w * delta), else (w * delta) * q; pos + delta * w), and other data blended toward
-static void poseBoneAnims( const mdlpp::MDL::MDL& animMdl, const BoneAnims& boneAnims, int rleFrames, int frame, const std::vector<int>* boneMap,
-                           std::vector<sourcepp::math::Quat>& rot, std::vector<Vector3>& pos, float weight = -1, bool post = false ){
+static void poseBoneAnims( const studio::Model& animMdl, const BoneAnims& boneAnims, int rleFrames, int frame, const std::vector<int>* boneMap,
+                           std::vector<studio::Quat>& rot, std::vector<Vector3>& pos, float weight = -1, bool post = false ){
 	const int frameCount = std::max( rleFrames, 1 );
 	frame = std::clamp( frame, 0, frameCount - 1 );
 	for ( const auto& ba : boneAnims ) {
-		const bool delta = ba.flags & mdlpp::MDL::AnimBoneData::FLAG_DELTA;
+		const bool delta = ba.flags & AnimBone::FLAG_DELTA;
 		if ( ba.bone >= animMdl.bones.size() || ( delta && weight < 0 ) )
 			continue;
 		const int t = boneMap != nullptr ? ( *boneMap )[ba.bone] : int( ba.bone );
 		if ( t < 0 || std::size_t( t ) >= rot.size() )
 			continue;
 		const auto& bone = animMdl.bones[ba.bone]; // scales the data was encoded with
-		std::optional<sourcepp::math::Quat> q;
+		std::optional<studio::Quat> q;
 		std::optional<Vector3> p;
-		if ( const auto *c = std::get_if<sourcepp::math::QuatCompressed64>( &ba.staticRotation ) )
-			q = c->decompress();
-		else if ( const auto *c = std::get_if<sourcepp::math::QuatCompressed48>( &ba.staticRotation ) )
-			q = c->decompress();
+		if ( ba.staticRotation )
+			q = ba.staticRotation;
 		else if ( ba.animRotationPtr ) {
 			const auto& ptr = *ba.animRotationPtr;
 			const int streams = ( ptr[0] > 0 ) + ( ptr[1] > 0 ) + ( ptr[2] > 0 );
@@ -302,12 +331,12 @@ static void poseBoneAnims( const mdlpp::MDL::MDL& animMdl, const BoneAnims& bone
 // per-bone skinning matrix of `base`: boneToWorld( animation, frame ) * poseToBone;
 // the animation may come from an $includemodel file, its bones mapped to ours by name through boneMap
 // merge: bones put where another model's same-named ones are (lowercase names, that model's space), the game's bone merge
-static std::vector<Mat34> sourceBoneMatrices( const mdlpp::MDL::MDL& base, const mdlpp::MDL::MDL* animMdl, const BoneAnims* boneAnims, int rleFrames, int frame, const std::vector<int>* boneMap, Model* handOf = nullptr,
+static std::vector<Mat34> sourceBoneMatrices( const studio::Model& base, const studio::Model* animMdl, const BoneAnims* boneAnims, int rleFrames, int frame, const std::vector<int>* boneMap, Model* handOf = nullptr,
                                               const std::vector<std::pair<std::string, Matrix4>>* merge = nullptr,
-                                              const std::function<void( std::vector<sourcepp::math::Quat>&, std::vector<Vector3>& )>& layer = {},
+                                              const std::function<void( std::vector<studio::Quat>&, std::vector<Vector3>& )>& layer = {},
                                               const std::function<void( std::size_t, Mat34& )>& turn = {} ){
 	const auto& bones = base.bones;
-	std::vector<sourcepp::math::Quat> rot( bones.size() );
+	std::vector<studio::Quat> rot( bones.size() );
 	std::vector<Vector3> pos( bones.size() );
 	for ( std::size_t b = 0; b < bones.size(); ++b ) {
 		rot[b] = bones[b].rotationQuat;
@@ -337,11 +366,7 @@ static std::vector<Mat34> sourceBoneMatrices( const mdlpp::MDL::MDL& base, const
 					break;
 				}
 		}
-		Mat34 poseToBone;
-		for ( int i = 0; i < 3; ++i )
-			for ( int j = 0; j < 4; ++j )
-				poseToBone[i][j] = bones[b].poseToBose[i][j];
-		skin[b] = mat34_multiplied( world[b], poseToBone );
+		skin[b] = mat34_multiplied( world[b], bones[b].poseToBone );
 		if ( handOf != nullptr ) {
 			const Mat34& m = world[b];
 			const Matrix4 matrix( m[0][0], m[1][0], m[2][0], 0,
@@ -361,12 +386,12 @@ static std::vector<Mat34> sourceBoneMatrices( const mdlpp::MDL::MDL& base, const
 }
 
 // weighted bone skinning of one vertex
-static void skinVertex( const mdlpp::VVD::Vertex& vertex, const std::vector<Mat34>& skin, Vector3& pos, Vector3& nrm ){
+static void skinVertex( const studio::Vertex& vertex, const std::vector<Mat34>& skin, Vector3& pos, Vector3& nrm ){
 	pos = nrm = Vector3( 0, 0, 0 );
 	float total = 0;
-	for ( int k = 0; k < vertex.boneWeight.boneCount; ++k ) {
-		const int b = vertex.boneWeight.bones[k];
-		const float wgt = vertex.boneWeight.weight[k];
+	for ( int k = 0; k < std::min<int>( vertex.boneCount, 3 ); ++k ) {
+		const int b = vertex.bones[k];
+		const float wgt = vertex.weight[k];
 		if ( b < 0 || std::size_t( b ) >= skin.size() || wgt <= 0 )
 			continue;
 		const Mat34& m = skin[b];
@@ -386,9 +411,9 @@ static void skinVertex( const mdlpp::VVD::Vertex& vertex, const std::vector<Mat3
 	}
 }
 
-static void processSourceMesh(mdlpp::StudioModel& mdl, mdlpp::BakedModel& baked, mdlpp::BakedModel::Mesh& mesh, const std::vector<Mat34>& skin, Model& model, std::vector<std::vector<uint32_t>>& sources) {
+static void processSourceMesh( const studio::Model& mdl, const std::vector<studio::Vertex>& vertices, const studio::Mesh& mesh, const std::vector<Mat34>& skin, Model& model, std::vector<std::vector<uint32_t>>& sources) {
 
-	if ( !mesh.indices.size() || !baked.vertices.size() ) {
+	if ( !mesh.indices.size() || !vertices.size() ) {
 		return;
 	}
 
@@ -396,11 +421,11 @@ static void processSourceMesh(mdlpp::StudioModel& mdl, mdlpp::BakedModel& baked,
 	auto& source = sources.emplace_back(); // baked vertex of each surface vertex, for re-posing
 
 	// read in geometry
-	std::map<size_t, size_t> indicesMap;
+	std::map<uint32_t, size_t> indicesMap;
 	for ( size_t i = 0; i < mesh.indices.size(); i += 3 ) {
 		bool faceOk = true;
 		for ( size_t j = 2; j != (size_t)-1; j-- ) {
-			if ( mesh.indices[i + j] >= baked.vertices.size() ) {
+			if ( mesh.indices[i + j] >= vertices.size() ) {
 				faceOk = false;
 				break;
 			}
@@ -409,7 +434,7 @@ static void processSourceMesh(mdlpp::StudioModel& mdl, mdlpp::BakedModel& baked,
 			for ( size_t j = 2; j != (size_t)-1; j-- ) {
 				if ( !indicesMap.contains( mesh.indices[i + j] ) ) {
 					indicesMap[mesh.indices[i + j]] = surface.vertices().size();
-					auto& vertex = baked.vertices[mesh.indices[i + j]];
+					auto& vertex = vertices[mesh.indices[i + j]];
 					source.push_back( mesh.indices[i + j] );
 					Vector3 pos, nrm;
 					skinVertex( vertex, skin, pos, nrm );
@@ -428,8 +453,8 @@ static void processSourceMesh(mdlpp::StudioModel& mdl, mdlpp::BakedModel& baked,
 
 	// material
 	bool foundShader = false;
-	if ( mesh.materialIndex >= 0 ) {
-		std::string material = findMaterialPath( mdl.mdl.materialDirectories, mdl.mdl.materials[mesh.materialIndex].name );
+	if ( mesh.material >= 0 && std::size_t( mesh.material ) < mdl.materials.size() ) {
+		std::string material = findMaterialPath( mdl.materialDirectories, mdl.materials[mesh.material] );
 		if ( material.length() > 0 ) {
 			surface.setShader( material.c_str() );
 			foundShader = true;
@@ -450,7 +475,7 @@ class SourceMDLAnimation final : public ModelAnimation
 {
 public:
 	struct Source {
-		std::shared_ptr<const mdlpp::MDL::MDL> mdl;
+		std::shared_ptr<const studio::Model> mdl;
 		std::shared_ptr<const std::vector<std::byte>> bytes; // the .mdl, for animation sections
 		std::vector<int> boneMap; // empty for the model itself
 		mutable std::vector<std::byte> ani; // external animation blocks, read on first use
@@ -465,8 +490,8 @@ private:
 		bool idle; // activity ACT_IDLE
 		bool post; // STUDIO_POST: a delta layer applied after the base rotation
 	};
-	mdlpp::StudioModel m_mdl;
-	mdlpp::BakedModel m_baked;
+	studio::Model m_mdl;
+	std::vector<studio::Vertex> m_baked;
 	std::vector<std::vector<uint32_t>> m_sources;
 	std::vector<Source> m_animSources;
 	std::vector<Sequence> m_sequences;
@@ -485,7 +510,7 @@ private:
 	}
 	// flex description weights from controller values, Source CStudioHdr::RunFlexRules
 	std::vector<float> runFlexRules( const std::vector<float>& values ) const {
-		const auto& mdl = m_mdl.mdl;
+		const auto& mdl = m_mdl;
 		const auto src = [&]( int controller ){
 			return controller >= 0 && std::size_t( controller ) < values.size() ? values[controller] : 0.f;
 		};
@@ -504,17 +529,17 @@ private:
 				if ( k > 60 )
 					break;
 				switch ( op.op ) {
-				case mdlpp::MDL::FLEX_OP_ADD: if ( k >= 2 ) stack[k - 2] += stack[k - 1], --k; break;
-				case mdlpp::MDL::FLEX_OP_SUB: if ( k >= 2 ) stack[k - 2] -= stack[k - 1], --k; break;
-				case mdlpp::MDL::FLEX_OP_MUL: if ( k >= 2 ) stack[k - 2] *= stack[k - 1], --k; break;
-				case mdlpp::MDL::FLEX_OP_DIV: if ( k >= 2 ) stack[k - 2] = stack[k - 1] > 0.0001f ? stack[k - 2] / stack[k - 1] : 0, --k; break;
-				case mdlpp::MDL::FLEX_OP_NEG: if ( k >= 1 ) stack[k - 1] = -stack[k - 1]; break;
-				case mdlpp::MDL::FLEX_OP_MAX: if ( k >= 2 ) stack[k - 2] = std::max( stack[k - 2], stack[k - 1] ), --k; break;
-				case mdlpp::MDL::FLEX_OP_MIN: if ( k >= 2 ) stack[k - 2] = std::min( stack[k - 2], stack[k - 1] ), --k; break;
-				case mdlpp::MDL::FLEX_OP_CONST: stack[k++] = op.d.value; break;
-				case mdlpp::MDL::FLEX_OP_FETCH1: stack[k++] = src( op.d.index ); break;
-				case mdlpp::MDL::FLEX_OP_FETCH2: stack[k++] = op.d.index >= 0 && std::size_t( op.d.index ) < dest.size() ? dest[op.d.index] : 0; break;
-				case mdlpp::MDL::FLEX_OP_COMBO: {
+				case studio::FLEX_OP_ADD: if ( k >= 2 ) stack[k - 2] += stack[k - 1], --k; break;
+				case studio::FLEX_OP_SUB: if ( k >= 2 ) stack[k - 2] -= stack[k - 1], --k; break;
+				case studio::FLEX_OP_MUL: if ( k >= 2 ) stack[k - 2] *= stack[k - 1], --k; break;
+				case studio::FLEX_OP_DIV: if ( k >= 2 ) stack[k - 2] = stack[k - 1] > 0.0001f ? stack[k - 2] / stack[k - 1] : 0, --k; break;
+				case studio::FLEX_OP_NEG: if ( k >= 1 ) stack[k - 1] = -stack[k - 1]; break;
+				case studio::FLEX_OP_MAX: if ( k >= 2 ) stack[k - 2] = std::max( stack[k - 2], stack[k - 1] ), --k; break;
+				case studio::FLEX_OP_MIN: if ( k >= 2 ) stack[k - 2] = std::min( stack[k - 2], stack[k - 1] ), --k; break;
+				case studio::FLEX_OP_CONST: stack[k++] = op.d.value; break;
+				case studio::FLEX_OP_FETCH1: stack[k++] = src( op.d.index ); break;
+				case studio::FLEX_OP_FETCH2: stack[k++] = op.d.index >= 0 && std::size_t( op.d.index ) < dest.size() ? dest[op.d.index] : 0; break;
+				case studio::FLEX_OP_COMBO: {
 					const int m = op.d.index, km = k - m;
 					if ( m < 1 || km < 0 ) break;
 					for ( int i = km + 1; i < k; ++i )
@@ -522,7 +547,7 @@ private:
 					k = km + 1;
 					break;
 				}
-				case mdlpp::MDL::FLEX_OP_DOMINATE: {
+				case studio::FLEX_OP_DOMINATE: {
 					const int m = op.d.index, km = k - m;
 					if ( m < 1 || km < 1 ) break;
 					float dv = stack[km];
@@ -532,9 +557,9 @@ private:
 					k -= m;
 					break;
 				}
-				case mdlpp::MDL::FLEX_OP_2WAY_0: stack[k++] = std::clamp( -src( op.d.index ), 0.f, 1.f ); break;
-				case mdlpp::MDL::FLEX_OP_2WAY_1: stack[k++] = std::clamp( src( op.d.index ), 0.f, 1.f ); break;
-				case mdlpp::MDL::FLEX_OP_NWAY: {
+				case studio::FLEX_OP_2WAY_0: stack[k++] = std::clamp( -src( op.d.index ), 0.f, 1.f ); break;
+				case studio::FLEX_OP_2WAY_1: stack[k++] = std::clamp( src( op.d.index ), 0.f, 1.f ); break;
+				case studio::FLEX_OP_NWAY: {
 					if ( k < 5 ) break;
 					float v = src( int( stack[k - 1] ) );
 					const float x = stack[k - 5], y = stack[k - 4], z = stack[k - 3], w = stack[k - 2];
@@ -543,12 +568,12 @@ private:
 					k -= 4;
 					break;
 				}
-				case mdlpp::MDL::FLEX_OP_DME_LOWER_EYELID:
-				case mdlpp::MDL::FLEX_OP_DME_UPPER_EYELID: {
+				case studio::FLEX_OP_DME_LOWER_EYELID:
+				case studio::FLEX_OP_DME_UPPER_EYELID: {
 					if ( k < 3 ) break;
 					const float closeV = unit( op.d.index, 0, 1 ), close = unit( int( stack[k - 1] ), 0, 1 );
 					const float upDown = int( stack[k - 3] ) >= 0 ? unit( int( stack[k - 3] ), -1, 1 ) : 0;
-					if ( op.op == mdlpp::MDL::FLEX_OP_DME_LOWER_EYELID )
+					if ( op.op == studio::FLEX_OP_DME_LOWER_EYELID )
 						stack[k - 3] = ( upDown > 0 ? 1 - upDown : 1 ) * ( 1 - closeV ) * close;
 					else
 						stack[k - 3] = ( upDown < 0 ? 1 + upDown : 1 ) * closeV * close;
@@ -566,7 +591,7 @@ private:
 
 	std::set<std::string> m_labels; // lowercase, a label already listed hides later ones (Source CVirtualModel::AppendSequences)
 	void addSequences( std::size_t source ){
-		const mdlpp::MDL::MDL& mdl = *m_animSources[source].mdl;
+		const studio::Model& mdl = *m_animSources[source].mdl;
 		for ( std::size_t i = 0; i < mdl.sequences.size(); ++i ) {
 			std::string key = mdl.sequences[i].label;
 			std::transform( key.begin(), key.end(), key.begin(), ::tolower );
@@ -576,17 +601,17 @@ private:
 		}
 	}
 public:
-	SourceMDLAnimation( mdlpp::StudioModel&& mdl, std::shared_ptr<const std::vector<std::byte>> bytes, mdlpp::BakedModel&& baked, std::vector<std::vector<uint32_t>>&& sources, std::vector<Source>&& includes ) :
+	SourceMDLAnimation( studio::Model&& mdl, std::shared_ptr<const std::vector<std::byte>> bytes, std::vector<studio::Vertex>&& baked, std::vector<std::vector<uint32_t>>&& sources, std::vector<Source>&& includes ) :
 		m_mdl( std::move( mdl ) ), m_baked( std::move( baked ) ), m_sources( std::move( sources ) ){
-		m_animSources.push_back( { std::shared_ptr<const mdlpp::MDL::MDL>( std::shared_ptr<void>(), &m_mdl.mdl ), std::move( bytes ), {} } );
+		m_animSources.push_back( { std::shared_ptr<const studio::Model>( std::shared_ptr<void>(), &m_mdl ), std::move( bytes ), {} } );
 		addSequences( 0 );
 		// ponytail: fixed point deltas use Source's default scale; studiohdr2's own scale is not read
-		const bool fixedPoint = ( int( m_mdl.mdl.flags ) & mdlpp::MDL::MDL::FLAG_VERT_ANIM_FIXED_POINT_SCALE ) != 0;
-		for ( const auto& part : m_mdl.mdl.bodyParts )
+		const bool fixedPoint = ( m_mdl.flags & studio::FLAG_VERT_ANIM_FIXED_POINT_SCALE ) != 0;
+		for ( const auto& part : m_mdl.bodyParts )
 			for ( const auto& model : part.models )
 				for ( const auto& mesh : model.meshes )
 					for ( const auto& flex : mesh.flexes ) {
-						if ( flex.vertAnims.empty() && flex.vertAnimsWrinkle.empty() )
+						if ( flex.vertAnims.empty() )
 							continue;
 						MeshFlex& f = m_flexes.emplace_back();
 						f.desc = flex.flexDescIndex;
@@ -595,20 +620,18 @@ public:
 						const auto add = [&]( const auto& a ){
 							const auto value = [&]( int16_t v ){ return fixedPoint ? v / 4096.f : half_to_float( uint16_t( v ) ); };
 							const uint32_t vertex = uint32_t( a.index + mesh.verticesOffset + model.verticesOffset / 48 );
-							if ( vertex < m_baked.vertices.size() )
+							if ( vertex < m_baked.size() )
 								f.verts.push_back( { vertex, a.speed / 255.f, a.side / 255.f, Vector3( value( a.delta[0] ), value( a.delta[1] ), value( a.delta[2] ) ) } );
 						};
 						for ( const auto& a : flex.vertAnims )
-							add( a );
-						for ( const auto& a : flex.vertAnimsWrinkle )
 							add( a );
 					}
 		for ( auto& source : includes ) {
 			const auto& include = source.mdl;
 			std::vector<int> map( include->bones.size(), -1 );
 			for ( std::size_t i = 0; i < include->bones.size(); ++i )
-				for ( std::size_t j = 0; j < m_mdl.mdl.bones.size(); ++j )
-					if ( string_equal_nocase( include->bones[i].name.c_str(), m_mdl.mdl.bones[j].name.c_str() ) ) {
+				for ( std::size_t j = 0; j < m_mdl.bones.size(); ++j )
+					if ( string_equal_nocase( include->bones[i].name.c_str(), m_mdl.bones[j].name.c_str() ) ) {
 						map[i] = int( j );
 						break;
 					}
@@ -623,7 +646,7 @@ public:
 	std::vector<std::string> flexControllers() const override {
 		std::vector<std::string> names;
 		if ( !m_flexes.empty() )
-			for ( const auto& controller : m_mdl.mdl.flexControllers )
+			for ( const auto& controller : m_mdl.flexControllers )
 				names.push_back( controller.name );
 		return names;
 	}
@@ -669,8 +692,8 @@ public:
 			block = anim.sections[section].animBlock;
 			index = anim.sections[section].animIndex;
 		}
-		if ( section < 0 && block == 0 )
-			return &anim.boneAnimations; // parsed by mdlpp
+		if ( section < 0 && block == 0 && index == 0 )
+			return nullptr; // no data
 		auto [ it, added ] = src.chains.try_emplace( { a, section } );
 		if ( added ) {
 			if ( block == 0 && src.bytes ) { // section inside the .mdl: relative to its mstudioanimdesc_t
@@ -693,13 +716,13 @@ public:
 						globalWarningStream() << "Source MDL: missing animation file " << name.c_str() << '\n';
 				}
 				if ( std::size_t( block ) < src.mdl->animationBlocks.size() )
-					it->second = parseAnimChain( src.ani, std::size_t( src.mdl->animationBlocks[block].dataStart ) + index, rleFrames );
+					it->second = parseAnimChain( src.ani, std::size_t( src.mdl->animationBlocks[block] ) + index, rleFrames );
 			}
 		}
 		return &it->second;
 	}
 	void poseOnBones( Model& model, const std::vector<std::pair<std::string, Matrix4>>& bones ) const override {
-		skinModel( model, sourceBoneMatrices( m_mdl.mdl, nullptr, nullptr, 1, 0, nullptr, &model, &bones ), {} ); // its bones too: a ragdoll's pose
+		skinModel( model, sourceBoneMatrices( m_mdl, nullptr, nullptr, 1, 0, nullptr, &model, &bones ), {} ); // its bones too: a ragdoll's pose
 	}
 	void skinModel( Model& model, const std::vector<Mat34>& skin, const std::map<uint32_t, Vector3>& flexed ) const {
 		std::size_t s = 0;
@@ -709,13 +732,13 @@ public:
 			for ( std::size_t v = 0; v < vertices.size() && v < source.size(); ++v ) {
 				Vector3 pos, nrm;
 				if ( const auto it = flexed.find( source[v] ); it != flexed.end() ) {
-					auto vertex = m_baked.vertices[source[v]];
+					auto vertex = m_baked[source[v]];
 					for ( int c = 0; c < 3; ++c )
 						vertex.position[c] += it->second[c];
 					skinVertex( vertex, skin, pos, nrm );
 				}
 				else
-					skinVertex( m_baked.vertices[source[v]], skin, pos, nrm );
+					skinVertex( m_baked[source[v]], skin, pos, nrm );
 				vertices[v].vertex = Vertex3f( pos[0], pos[1], pos[2] );
 				vertices[v].normal = Normal3f( nrm[0], nrm[1], nrm[2] );
 			}
@@ -724,7 +747,7 @@ public:
 		model.updateAABB();
 	}
 	void pose( Model& model, int sequence, float time, const std::vector<float>* flex = nullptr, const PoseLayer* layer = nullptr, const std::vector<float>* delayedFlex = nullptr ) const override {
-		const mdlpp::MDL::MDL* animMdl = nullptr;
+		const studio::Model* animMdl = nullptr;
 		const std::vector<int>* boneMap = nullptr;
 		const BoneAnims* bones = nullptr;
 		int frame = 0, rleFrames = 1;
@@ -739,7 +762,7 @@ public:
 			bones = bonesFor( source, seq.animation, frame, frame, rleFrames );
 		}
 		// a gesture over it: its frame's bones added (delta) or blended in by the layer's weight
-		const auto layered = [&]( std::vector<sourcepp::math::Quat>& rot, std::vector<Vector3>& pos ){
+		const auto layered = [&]( std::vector<studio::Quat>& rot, std::vector<Vector3>& pos ){
 			if ( layer == nullptr || layer->sequence < 0 || std::size_t( layer->sequence ) >= m_sequences.size() || m_sequences[layer->sequence].animation < 0 )
 				return;
 			const auto& seq = m_sequences[layer->sequence];
@@ -755,7 +778,7 @@ public:
 		std::function<void( std::size_t, Mat34& )> turn;
 		if ( layer != nullptr && ( layer->headYaw != 0 || layer->headPitch != 0 ) )
 			turn = [&]( std::size_t b, Mat34& world ){
-				std::string name = m_mdl.mdl.bones[b].name;
+				std::string name = m_mdl.bones[b].name;
 				std::transform( name.begin(), name.end(), name.begin(), ::tolower );
 				const float share = name.ends_with( "bip01_head1" ) ? 0.65f : name.ends_with( "bip01_neck1" ) ? 0.35f : 0.f;
 				if ( share == 0 )
@@ -770,21 +793,21 @@ public:
 						turned[i][j] = r[i][0] * world[0][j] + r[i][1] * world[1][j] + r[i][2] * world[2][j];
 				world = turned; // its position (column 3) kept: turned about itself
 			};
-		const std::vector<Mat34> skin = sourceBoneMatrices( m_mdl.mdl, animMdl, bones, rleFrames, frame, boneMap, &model, nullptr, layered, turn );
+		const std::vector<Mat34> skin = sourceBoneMatrices( m_mdl, animMdl, bones, rleFrames, frame, boneMap, &model, nullptr, layered, turn );
 		// face: the flexed vertices' offsets in the bind pose, skinned with them (Source R_StudioFlexVerts): a vertex
 		// follows the weights by its speed and the delayed (smoothed) weights by the rest
 		std::map<uint32_t, Vector3> flexed;
 		if ( flex != nullptr && !m_flexes.empty() ) {
 			std::vector<float> values( *flex );
-			values.resize( m_mdl.mdl.flexControllers.size(), 0.f );
+			values.resize( m_mdl.flexControllers.size(), 0.f );
 			for ( std::size_t c = 0; c < values.size(); ++c ) {
-				const auto& controller = m_mdl.mdl.flexControllers[c];
+				const auto& controller = m_mdl.flexControllers[c];
 				values[c] = std::clamp( values[c], std::min( controller.min, controller.max ), std::max( controller.min, controller.max ) );
 			}
 			const auto clamped = [&]( std::vector<float> values ){
-				values.resize( m_mdl.mdl.flexControllers.size(), 0.f );
+				values.resize( m_mdl.flexControllers.size(), 0.f );
 				for ( std::size_t c = 0; c < values.size(); ++c ) {
-					const auto& controller = m_mdl.mdl.flexControllers[c];
+					const auto& controller = m_mdl.flexControllers[c];
 					values[c] = std::clamp( values[c], std::min( controller.min, controller.max ), std::max( controller.min, controller.max ) );
 				}
 				return values;
@@ -810,11 +833,11 @@ public:
 
 // animation data of the model's $includemodel files (only the .mdl is needed), and theirs in turn
 // ponytail: each model keeps its own copy of its include files; share them by name if memory matters
-static void loadIncludeModels( const mdlpp::MDL::MDL& mdl, std::vector<SourceMDLAnimation::Source>& includes, std::set<std::string>& seen ){
+static void loadIncludeModels( const studio::Model& mdl, std::vector<SourceMDLAnimation::Source>& includes, std::set<std::string>& seen ){
 	for ( const auto& include : mdl.includeModels ) {
-		if ( include.name.empty() )
+		if ( include.empty() )
 			continue;
-		std::string name = include.name; // studiomdl keeps the path as written in the .qc, '\\' too
+		std::string name = include; // studiomdl keeps the path as written in the .qc, '\\' too
 		std::replace( name.begin(), name.end(), '\\', '/' );
 		if ( !seen.insert( name ).second ) // a cycle, or included twice
 			continue;
@@ -825,7 +848,7 @@ static void loadIncludeModels( const mdlpp::MDL::MDL& mdl, std::vector<SourceMDL
 		}
 		ScopedArchiveBuffer buffer( *file );
 		const auto *data = reinterpret_cast<const std::byte*>( buffer.buffer );
-		auto parsed = std::make_shared<mdlpp::MDL::MDL>();
+		auto parsed = std::make_shared<studio::Model>();
 		const bool ok = parsed->open( data, buffer.length );
 		if ( ok )
 			includes.push_back( { parsed, std::make_shared<const std::vector<std::byte>>( data, data + buffer.length ), {} } );
@@ -834,7 +857,7 @@ static void loadIncludeModels( const mdlpp::MDL::MDL& mdl, std::vector<SourceMDL
 			loadIncludeModels( *parsed, includes, seen );
 	}
 }
-static std::vector<SourceMDLAnimation::Source> loadIncludeModels( const mdlpp::MDL::MDL& mdl ){
+static std::vector<SourceMDLAnimation::Source> loadIncludeModels( const studio::Model& mdl ){
 	std::vector<SourceMDLAnimation::Source> includes;
 	std::set<std::string> seen;
 	loadIncludeModels( mdl, includes, seen );
@@ -849,7 +872,7 @@ static std::vector<SourceMDLAnimation::Source> loadIncludeModels( const mdlpp::M
 
 // the .phy collision model: each solid's triangles (IVP compact ledges), in inches; one solid is in model space
 // (studiomdl's ConvertToWorldSpace), a jointed model's solids are in the space of the bone the text section names
-static void loadSourcePhy( const char* phyFilename, const mdlpp::MDL::MDL& mdl, Model& model ){
+static void loadSourcePhy( const char* phyFilename, const studio::Model& mdl, Model& model ){
 	ArchiveFile* file = GlobalFileSystem().openFile( phyFilename );
 	if ( file == nullptr )
 		return;
@@ -937,7 +960,7 @@ static void loadSourcePhy( const char* phyFilename, const mdlpp::MDL::MDL& mdl, 
 				model.m_ragdoll[i].bone = name;
 			}
 		const auto bindOrigin = [&]( int b ){ // the bone's bind-pose position: -Rᵀt of its poseToBone
-			const auto& m = mdl.bones[b].poseToBose;
+			const auto& m = mdl.bones[b].poseToBone;
 			return Vector3( -( m[0][0] * m[0][3] + m[1][0] * m[1][3] + m[2][0] * m[2][3] ),
 			                -( m[0][1] * m[0][3] + m[1][1] * m[1][3] + m[2][1] * m[2][3] ),
 			                -( m[0][2] * m[0][3] + m[1][2] * m[1][3] + m[2][2] * m[2][3] ) );
@@ -948,10 +971,10 @@ static void loadSourcePhy( const char* phyFilename, const mdlpp::MDL::MDL& mdl, 
 			const int parent = value( block, "parent" ), child = value( block, "child" );
 			if ( parent < 0 || child < 0 || parent == child || parent >= solidCount || child >= solidCount || boneOf[parent] < 0 || boneOf[child] < 0 )
 				continue;
-			const auto& m = mdl.bones[boneOf[parent]].poseToBose;
+			const auto& m = mdl.bones[boneOf[parent]].poseToBone;
 			const Vector3 c = bindOrigin( boneOf[child] );
 			model.m_ragdoll[child].parent = parent;
-			const auto& mc = mdl.bones[boneOf[child]].poseToBose; // parent poseToBone × child boneToPose, rotations
+			const auto& mc = mdl.bones[boneOf[child]].poseToBone; // parent poseToBone × child boneToPose, rotations
 			for ( int i = 0; i < 3; ++i )
 				for ( int j = 0; j < 3; ++j )
 					model.m_ragdoll[child].bindInParent[i * 3 + j] = m[i][0] * mc[j][0] + m[i][1] * mc[j][1] + m[i][2] * mc[j][2];
@@ -1025,48 +1048,42 @@ scene::Node& loadSourceMDL( unsigned char* mdlBuffer, int mdlBufferLength, const
 	ScopedArchiveBuffer vvdBuffer( *vvdFile );
 
 	// parse data
-	mdlpp::StudioModel mdl;
-	if ( !mdl.open( mdlBuffer, mdlBufferLength, vtxBuffer.buffer, vtxBuffer.length, vvdBuffer.buffer, vvdBuffer.length ) ) {
+	studio::Model mdl;
+	std::vector<studio::Vertex> baked;
+	const auto bytes = std::make_shared<const std::vector<std::byte>>( reinterpret_cast<const std::byte*>( mdlBuffer ), reinterpret_cast<const std::byte*>( mdlBuffer ) + mdlBufferLength );
+	const bool parsed = mdl.open( bytes->data(), bytes->size() )
+	                 && mdl.openVtx( reinterpret_cast<const std::byte*>( vtxBuffer.buffer ), vtxBuffer.length )
+	                 && mdl.openVvd( reinterpret_cast<const std::byte*>( vvdBuffer.buffer ), vvdBuffer.length, baked );
+	vtxFile->release();
+	vvdFile->release();
+	if ( !parsed ) {
 		globalWarningStream() << "Source MDL: parse failed for " << mdlFilename << '\n';
-		vtxFile->release();
-		vvdFile->release();
 		Model_constructNull( modelNode->model() );
 		return modelNode->node();
 	}
-
-	// clean up
-	vtxFile->release();
-	vvdFile->release();
-
-#if 0
-	// set transform
-	for (const auto& bone : mdl.mdl.bones) {
-		if (bone.parent == -1) {
-			modelNode->model().setLocalToWorld(matrix4_rotation_for_quaternion(Quaternion(bone.rotationQuat[0], bone.rotationQuat[1], bone.rotationQuat[2], bone.rotationQuat[3])));
-			break;
-		}
-	}
-#endif
-
-	// bake and read in
-	mdlpp::BakedModel baked = mdl.processModelData();
-	if ( !baked.meshes.size() ) {
+	if ( std::ranges::none_of( mdl.bodyParts, []( const auto& part ){ return std::ranges::any_of( part.models, []( const auto& m ){
+			return m.verticesCount > 0 && std::ranges::any_of( m.meshes, []( const auto& mesh ){ return !mesh.indices.empty(); } ); } ); } ) ) {
 		globalWarningStream() << "Source MDL: no meshes in " << mdlFilename << '\n';
 		Model_constructNull( modelNode->model() );
 		return modelNode->node();
 	}
-	const int baseAnim = sequenceAnimation( mdl.mdl, 0 );
-	const std::vector<Mat34> skin = baseAnim >= 0 && mdl.mdl.animations[baseAnim].animBlock == 0
-	                              ? sourceBoneMatrices( mdl.mdl, &mdl.mdl, &mdl.mdl.animations[baseAnim].boneAnimations, mdl.mdl.animations[baseAnim].frameCount, 0, nullptr, &modelNode->model() )
-	                              : sourceBoneMatrices( mdl.mdl, nullptr, nullptr, 1, 0, nullptr, &modelNode->model() );
+	// the first sequence's first frame, as the engine draws a model at rest
+	const int baseAnim = sequenceAnimation( mdl, 0 );
+	BoneAnims basePose;
+	if ( baseAnim >= 0 && mdl.animations[baseAnim].animBlock == 0 && mdl.animations[baseAnim].animIndex != 0 && bytes->size() >= 188 ) {
+		int32_t localAnimIndex = 0;
+		std::memcpy( &localAnimIndex, bytes->data() + 184, 4 ); // studiohdr_t::localanimindex
+		basePose = parseAnimChain( *bytes, std::size_t( localAnimIndex ) + baseAnim * 100 + mdl.animations[baseAnim].animIndex, mdl.animations[baseAnim].frameCount );
+	}
+	const std::vector<Mat34> skin = !basePose.empty()
+	                              ? sourceBoneMatrices( mdl, &mdl, &basePose, mdl.animations[baseAnim].frameCount, 0, nullptr, &modelNode->model() )
+	                              : sourceBoneMatrices( mdl, nullptr, nullptr, 1, 0, nullptr, &modelNode->model() );
 	std::vector<std::vector<uint32_t>> sources;
-	// baked.meshes follow bodypart -> submodel -> mesh order (empty submodels skipped);
 	// every submodel is loaded, the instance draws the one its entity's "body" picks
 	Model& model = modelNode->model();
 	std::vector<int> surfaceMaterial; // skin slot of each surface
-	std::size_t meshIndex = 0;
-	for ( std::size_t p = 0; p < mdl.mdl.bodyParts.size(); ++p ) {
-		const auto& bodyPart = mdl.mdl.bodyParts[p];
+	for ( std::size_t p = 0; p < mdl.bodyParts.size(); ++p ) {
+		const auto& bodyPart = mdl.bodyParts[p];
 		model.m_bodyGroups.emplace_back( bodyPart.name, int( bodyPart.models.size() ) );
 		auto& names = model.m_bodyChoiceNames.emplace_back();
 		for ( const auto& submodel : bodyPart.models )
@@ -1074,12 +1091,12 @@ scene::Node& loadSourceMDL( unsigned char* mdlBuffer, int mdlBufferLength, const
 		for ( std::size_t m = 0; m < bodyPart.models.size(); ++m ) {
 			if ( bodyPart.models[m].verticesCount == 0 )
 				continue;
-			for ( std::size_t k = 0; k < bodyPart.models[m].meshes.size() && meshIndex < baked.meshes.size(); ++k, ++meshIndex ) {
+			for ( const auto& mesh : bodyPart.models[m].meshes ) {
 				const std::size_t before = model.size();
-				processSourceMesh( mdl, baked, baked.meshes[meshIndex], skin, model, sources );
+				processSourceMesh( mdl, baked, mesh, skin, model, sources );
 				if ( model.size() > before ) {
 					model.m_surfaceBody.emplace_back( int( p ), int( m ) );
-					surfaceMaterial.push_back( baked.meshes[meshIndex].materialIndex );
+					surfaceMaterial.push_back( mesh.material );
 				}
 			}
 		}
@@ -1090,18 +1107,18 @@ scene::Node& loadSourceMDL( unsigned char* mdlBuffer, int mdlBufferLength, const
 		model.m_surfaceBody.clear();
 	}
 	// skin families: the material each surface's slot gets in each skin
-	if ( mdl.mdl.skins.size() > 1 ) {
-		for ( const auto& family : mdl.mdl.skins ) {
+	if ( mdl.skins.size() > 1 ) {
+		for ( const auto& family : mdl.skins ) {
 			auto& shaders = model.m_skinShaders.emplace_back();
 			for ( const int slot : surfaceMaterial ) {
 				const int material = slot >= 0 && std::size_t( slot ) < family.size() ? family[slot] : -1;
-				shaders.push_back( material >= 0 && std::size_t( material ) < mdl.mdl.materials.size()
-				                   ? findMaterialPath( mdl.mdl.materialDirectories, mdl.mdl.materials[material].name ) : std::string() );
+				shaders.push_back( material >= 0 && std::size_t( material ) < mdl.materials.size()
+				                   ? findMaterialPath( mdl.materialDirectories, mdl.materials[material] ) : std::string() );
 			}
 		}
 	}
 
-	for ( const auto& a : mdl.mdl.attachments ) {
+	for ( const auto& a : mdl.attachments ) {
 		const auto& m = a.localMatrix;
 		model.m_attachments.push_back( { a.name, a.bone, Matrix4( m[0][0], m[1][0], m[2][0], 0,
 		                                                          m[0][1], m[1][1], m[2][1], 0,
@@ -1111,16 +1128,15 @@ scene::Node& loadSourceMDL( unsigned char* mdlBuffer, int mdlBufferLength, const
 	{
 		std::string phy = mdlFilename;
 		phy = ( phy.find_last_of( '.' ) == std::string::npos ? phy : phy.substr( 0, phy.find_last_of( '.' ) ) ) + ".phy";
-		loadSourcePhy( phy.c_str(), mdl.mdl, model );
+		loadSourcePhy( phy.c_str(), mdl, model );
 	}
 
 	// keep the data for sequence poses only when there is something to animate
-	auto includes = loadIncludeModels( mdl.mdl );
-	const bool animated = !includes.empty() || mdl.mdl.sequences.size() > 1 || !mdl.mdl.flexControllers.empty() || mdl.mdl.bones.size() > 1 // bone merge
-	                   || std::ranges::any_of( mdl.mdl.animations, []( const auto& a ){ return a.frameCount > 1; } );
+	auto includes = loadIncludeModels( mdl );
+	const bool animated = !includes.empty() || mdl.sequences.size() > 1 || !mdl.flexControllers.empty() || mdl.bones.size() > 1 // bone merge
+	                   || std::ranges::any_of( mdl.animations, []( const auto& a ){ return a.frameCount > 1; } );
 	if ( animated ) {
-		const auto *data = reinterpret_cast<const std::byte*>( mdlBuffer );
-		auto animation = std::make_unique<SourceMDLAnimation>( std::move( mdl ), std::make_shared<const std::vector<std::byte>>( data, data + mdlBufferLength ),
+		auto animation = std::make_unique<SourceMDLAnimation>( std::move( mdl ), bytes,
 		                                                       std::move( baked ), std::move( sources ), std::move( includes ) );
 		globalOutputStream() << "Source MDL: " << animation->sequenceCount() << " sequences in " << mdlFilename << '\n';
 		modelNode->model().m_animation = std::move( animation );
