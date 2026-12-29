@@ -45,14 +45,14 @@
 
 #include "entityinspector.h"
 
-#include <toolpp/toolpp.h>
+#include "fgd.h"
 
 typedef std::map<const char*, EntityClass*, RawStringLessNoCase> EntityClasses;
 static EntityClasses g_EntityClassFGD_classes;
 typedef std::map<CopiedString, ListAttributeType> ListAttributeTypes;
 ListAttributeTypes g_listTypesFGD;
 
-static std::vector<toolpp::FGD::Entity::ClassProperty>::const_iterator findClassProperty( const toolpp::FGD::Entity& entity, const char *name ) {
+static std::vector<fgd::Entity::ClassProperty>::const_iterator findClassProperty( const fgd::Entity& entity, const char *name ) {
 	auto first = entity.classProperties.cbegin();
 	auto last = entity.classProperties.cend();
 	while ( first != last ) {
@@ -74,7 +74,7 @@ static void insertOrReplaceAttribute( EntityClass& entityClass, const char* key,
 	EntityClass_insertAttribute( entityClass, key, attribute );
 }
 
-static void addChoicesToEntity( EntityClass* entityClass, const std::vector<toolpp::FGD::Entity::FieldChoices>& fields ) {
+static void addChoicesToEntity( EntityClass* entityClass, const std::vector<fgd::Entity::FieldChoices>& fields ) {
 	for ( const auto& field : fields ) {
 		EntityClassAttribute attribute;
 		attribute.m_name = field.name;
@@ -94,7 +94,7 @@ static void addChoicesToEntity( EntityClass* entityClass, const std::vector<tool
 	}
 }
 
-static void addIOToEntity( EntityClass* entityClass, const std::vector<toolpp::FGD::Entity::IO>& inputs, const std::vector<toolpp::FGD::Entity::IO>& outputs ) {
+static void addIOToEntity( EntityClass* entityClass, const std::vector<fgd::Entity::IO>& inputs, const std::vector<fgd::Entity::IO>& outputs ) {
 	for ( const auto& input : inputs ) {
 		EntityClassAttribute attribute;
 		attribute.m_name = input.name;
@@ -113,7 +113,7 @@ static void addIOToEntity( EntityClass* entityClass, const std::vector<toolpp::F
 	}
 }
 
-static void addFieldsToEntity( EntityClass* entityClass, const std::vector<toolpp::FGD::Entity::Field>& fields ) {
+static void addFieldsToEntity( EntityClass* entityClass, const std::vector<fgd::Entity::Field>& fields ) {
 	for ( const auto& field : fields ) {
 		EntityClassAttribute attribute;
 		attribute.m_name = field.name;
@@ -166,7 +166,7 @@ static void addFieldsToEntity( EntityClass* entityClass, const std::vector<toolp
 	}
 }
 
-static void addFlagsToEntity( EntityClass* entityClass, const std::vector<toolpp::FGD::Entity::FieldFlags>& fields ) {
+static void addFlagsToEntity( EntityClass* entityClass, const std::vector<fgd::Entity::FieldFlags>& fields ) {
 	for ( const auto& field : fields ) {
 		std::string name = field.name.data();
 		entityClass->flags[name].displayName = field.displayName;
@@ -196,7 +196,7 @@ static void addFlagsToEntity( EntityClass* entityClass, const std::vector<toolpp
 	}
 }
 
-static void addColorToEntity( EntityClass* entityClass, const toolpp::FGD::Entity& entity ) {
+static void addColorToEntity( EntityClass* entityClass, const fgd::Entity& entity ) {
 	if ( entityClass->colorSpecified ) {
 		return;
 	}
@@ -210,7 +210,7 @@ static void addColorToEntity( EntityClass* entityClass, const toolpp::FGD::Entit
 	}
 }
 
-static void addSizeToEntity( EntityClass* entityClass, const toolpp::FGD::Entity& entity ) {
+static void addSizeToEntity( EntityClass* entityClass, const fgd::Entity& entity ) {
 	if ( entityClass->sizeSpecified || !entityClass->fixedsize ) {
 		return;
 	}
@@ -245,7 +245,7 @@ static void addSizeToEntity( EntityClass* entityClass, const toolpp::FGD::Entity
 	}
 }
 
-static void addHelpersToEntity( EntityClass* entityClass, const toolpp::FGD::Entity& entity ) {
+static void addHelpersToEntity( EntityClass* entityClass, const fgd::Entity& entity ) {
 	const auto split = []( std::string_view args ){
 		std::vector<std::string> out;
 		for ( std::size_t start = 0; start <= args.size(); ) {
@@ -280,7 +280,7 @@ static void addHelpersToEntity( EntityClass* entityClass, const toolpp::FGD::Ent
 	}
 }
 
-static void addModelToEntity( EntityClass* entityClass, const toolpp::FGD::Entity& entity ) {
+static void addModelToEntity( EntityClass* entityClass, const fgd::Entity& entity ) {
 	addHelpersToEntity( entityClass, entity );
 	entityClass->decal_is |= findClassProperty( entity, "decal" ) != entity.classProperties.end();
 	entityClass->sprite_is |= findClassProperty( entity, "sprite" ) != entity.classProperties.end();
@@ -380,7 +380,7 @@ static void addModelToEntity( EntityClass* entityClass, const toolpp::FGD::Entit
 	}
 }
 
-static void addMiscToEntity( EntityClass* entityClass, const toolpp::FGD::Entity& entity ) {
+static void addMiscToEntity( EntityClass* entityClass, const fgd::Entity& entity ) {
 	if ( auto prop = findClassProperty( entity, "quadbounds" ); prop != entity.classProperties.end() ) {
 		entityClass->quadbounds = true;
 	}
@@ -392,7 +392,7 @@ static void addMiscToEntity( EntityClass* entityClass, const toolpp::FGD::Entity
 	}
 }
 
-static void addBaseAttributes( EntityClass* entityClass, const std::unordered_map<std::string_view, toolpp::FGD::Entity>& entities, const toolpp::FGD::Entity& entity ) {
+static void addBaseAttributes( EntityClass* entityClass, const std::unordered_map<std::string, fgd::Entity>& entities, const fgd::Entity& entity ) {
 	if ( auto baseProperty = findClassProperty( entity, "base" ); baseProperty != entity.classProperties.end() ) {
 		StringInputStream istream( (*baseProperty).arguments );
 		Tokeniser& tokeniser = GlobalScriptLibrary().m_pfnNewScriptTokeniser( istream );
@@ -417,7 +417,7 @@ static void addBaseAttributes( EntityClass* entityClass, const std::unordered_ma
 }
 
 void Eclass_ScanFile_fgd( EntityClassCollector& collector, const char *filename ){
-	toolpp::FGD fgd;
+	fgd::FGD fgd;
 
 	try {
 		fgd.load(filename);
