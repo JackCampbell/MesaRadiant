@@ -22,172 +22,104 @@
 #include "archive.h"
 
 #include "idatastream.h"
-#include "commandlib.h"
-#include "bytestreamutils.h"
-#include <algorithm>
-#include "stream/filestream.h"
-
 #include "iarchive.h"
-
+#include "qerplugin.h"
 #include "archivelib.h"
-
-#include "plugin.h"
-
-#include <map>
 #include "string/string.h"
-#include "fs_filesystem.h"
 
-#include <vpkpp/vpkpp.h>
+#include <cstring>
+#include <vector>
 
-class VpkFileInputStream : public InputStream
+// MesaRadiant: VPKs are read with Black Mesa's own file system (bin/filesystem_stdio.so, see radiant/bmsgame.cpp)
+
+class BufferInputStream : public InputStream
 {
 	std::vector<std::byte> m_data;
-	InputStream::size_type m_pos;
+	std::size_t m_pos = 0;
 public:
-	typedef InputStream::size_type size_type;
-	typedef InputStream::byte_type byte_type;
-
-	VpkFileInputStream( std::vector<std::byte>&& data ) : m_data( data ), m_pos( 0 ) { }
-
-	virtual size_type read( byte_type* buffer, size_type length ) {
-		if (m_pos >= m_data.size()) return 0;
-		size_type len = length > (m_data.size() - m_pos) ? (m_data.size() - m_pos) : length;
-		memcpy(buffer, m_data.data() + m_pos, len);
+	BufferInputStream( std::vector<std::byte>&& data ) : m_data( std::move( data ) ){}
+	size_type read( byte_type* buffer, size_type length ) override {
+		const std::size_t len = std::min<std::size_t>( length, m_data.size() - m_pos );
+		std::memcpy( buffer, m_data.data() + m_pos, len );
 		m_pos += len;
 		return len;
+	}
+	std::size_t size() const {
+		return m_data.size();
+	}
+};
+
+class BufferTextInputStream : public TextInputStream
+{
+	BufferInputStream m_stream;
+public:
+	BufferTextInputStream( std::vector<std::byte>&& data ) : m_stream( std::move( data ) ){}
+	std::size_t read( char* buffer, std::size_t length ) override {
+		return m_stream.read( reinterpret_cast<InputStream::byte_type*>( buffer ), length );
 	}
 };
 
 class VpkArchiveFile final : public ArchiveFile
 {
 	CopiedString m_name;
-	FileInputStream::size_type m_size;
-	VpkFileInputStream m_istream;
+	BufferInputStream m_stream;
 public:
-	typedef FileInputStream::size_type size_type;
-	typedef FileInputStream::position_type position_type;
-
-	VpkArchiveFile( const char* name, vpkpp::PackFile* vpk, vpkpp::Entry& entry ) : m_name( name ), m_size( entry.length ), m_istream( std::move(vpk->readEntry(name).value()) ) {
-
-	}
-
+	VpkArchiveFile( const char* name, std::vector<std::byte>&& data ) : m_name( name ), m_stream( std::move( data ) ){}
 	void release() override {
 		delete this;
 	}
-	size_type size() const override {
-		return m_size;
+	std::size_t size() const override {
+		return m_stream.size();
 	}
 	const char* getName() const override {
 		return m_name.c_str();
 	}
 	InputStream& getInputStream() override {
-		return m_istream;
-	}
-};
-
-class VpkTextInputStream : public TextInputStream
-{
-	std::vector<std::byte> m_data;
-	std::size_t m_pos;
-public:
-	VpkTextInputStream( std::vector<std::byte>&& data ) : m_data( data ), m_pos( 0 ) { }
-
-	virtual std::size_t read( char* buffer, std::size_t length ) {
-		if (m_pos >= m_data.size()) return 0;
-		std::size_t len = length > (m_data.size() - m_pos) ? (m_data.size() - m_pos) : length;
-		memcpy(buffer, m_data.data() + m_pos, len);
-		m_pos += len;
-		return len;
+		return m_stream;
 	}
 };
 
 class VpkArchiveTextFile final : public ArchiveTextFile
 {
-	CopiedString m_name;
-	FileInputStream::size_type m_size;
-	VpkTextInputStream m_istream;
+	BufferTextInputStream m_stream;
 public:
-	typedef FileInputStream::size_type size_type;
-	typedef FileInputStream::position_type position_type;
-
-	VpkArchiveTextFile( const char* name, vpkpp::PackFile* vpk, vpkpp::Entry& entry ) : m_name( name ), m_size( entry.length ), m_istream( std::move(vpk->readEntry(name).value()) ) {
-
-	}
-
+	VpkArchiveTextFile( std::vector<std::byte>&& data ) : m_stream( std::move( data ) ){}
 	void release() override {
 		delete this;
 	}
 	TextInputStream& getInputStream() override {
-		return m_istream;
+		return m_stream;
 	}
 };
 
 class VpkArchive final : public Archive
 {
-	std::unique_ptr<vpkpp::PackFile> m_vpk;
-	CopiedString m_name;
-
+	int m_vpk;
 public:
-
-	VpkArchive( const char* name ) : m_name( name ) {
-		if ( string_equal_suffix_nocase( name, "_dir.vpk" ) ) {
-			m_vpk = vpkpp::VPK::open(name);
-		} else if ( string_equal_suffix_nocase( name, "pack000.vpk" ) ) {
-			m_vpk = vpkpp::VPK_VTMB::open(name);
-		} else if ( string_equal_suffix_nocase( name, ".gma" ) ) {
-			m_vpk = vpkpp::GMA::open(name);
-		} else if ( string_equal_suffix_nocase( name, ".gcf" ) ) {
-			m_vpk = vpkpp::GCF::open(name);
-		} else if ( string_equal_suffix_nocase( name, ".pak" ) || string_equal_suffix_nocase( name, ".sin" ) ) {
-			m_vpk = vpkpp::PAK::open(name);
-		} else if ( string_equal_suffix_nocase( name, ".zip" ) || string_equal_suffix_nocase( name, ".pk3" ) || string_equal_suffix_nocase( name, ".pk4" ) || string_equal_suffix_nocase( name, ".dpk" ) ) {
-			m_vpk = vpkpp::ZIP::open(name);
-		}
+	VpkArchive( const char* name ) : m_vpk( GlobalRadiant().bmsVpkOpen( name ) ){}
+	~VpkArchive(){
+		if ( m_vpk >= 0 )
+			GlobalRadiant().bmsVpkClose( m_vpk );
 	}
-
-	~VpkArchive() { }
-
 	void release() override {
 		delete this;
 	}
-
 	ArchiveFile* openFile( const char* name ) override {
-		if ( m_vpk ) {
-			auto entry = m_vpk->findEntry( name );
-			if ( entry ) {
-				return new VpkArchiveFile( name, m_vpk.get(), entry.value() );
-			}
-		}
-		return 0;
+		std::vector<std::byte> data;
+		return m_vpk >= 0 && GlobalRadiant().bmsVpkRead( m_vpk, name, data ) ? new VpkArchiveFile( name, std::move( data ) ) : nullptr;
 	}
-	virtual ArchiveTextFile* openTextFile( const char* name ) override {
-		if ( m_vpk ) {
-			auto entry = m_vpk->findEntry( name );
-			if ( entry ) {
-				return new VpkArchiveTextFile( name, m_vpk.get(), entry.value() );
-			}
-		}
-		return 0;
+	ArchiveTextFile* openTextFile( const char* name ) override {
+		std::vector<std::byte> data;
+		return m_vpk >= 0 && GlobalRadiant().bmsVpkRead( m_vpk, name, data ) ? new VpkArchiveTextFile( std::move( data ) ) : nullptr;
 	}
 	bool containsFile( const char* name ) override {
-		if ( m_vpk ) {
-			return m_vpk->hasEntry( name );
-		}
-		return false;
+		return m_vpk >= 0 && GlobalRadiant().bmsVpkContains( m_vpk, name );
 	}
 	void forEachFile( VisitorFunc visitor, const char* root ) override {
-		if ( m_vpk ) {
-			const auto visit = [&visitor](const std::string& path, const vpkpp::Entry& entry) {
-				visitor.file( path.c_str() );
-			};
-			if ( string_empty( root ) ) // the whole VPK: under a parent dir vpkpp would look for "/..."
-				m_vpk->runForAllEntries( visit );
-			else
-				m_vpk->runForAllEntries( root, visit );
-		}
+		if ( m_vpk >= 0 )
+			GlobalRadiant().bmsVpkForEach( m_vpk, root, [&]( const char* path ){ visitor.file( path ); } );
 	}
 };
-
 
 Archive* OpenArchive( const char* name ){
 	return new VpkArchive( name );

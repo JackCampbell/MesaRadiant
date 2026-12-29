@@ -73,6 +73,7 @@
 #include "findtexturedialog.h"
 #include "nullmodel.h"
 #include "grid.h"
+#include "bmsgame.h"
 
 #include "modulesystem/modulesmap.h"
 #include "modulesystem/singletonmodule.h"
@@ -117,6 +118,18 @@ Vector3 XYWindow_windowToWorld( const WindowVector& position ){
 
 Vector3 Camera_getOrigin(){
 	return Camera_getOrigin( *g_pParentWnd->GetCamWnd() );
+}
+
+// MesaRadiant: the game's libraries load with the first VPK, from the engine path set by then
+static int bmsVpkOpen( const char* dirVpk ){
+	if ( !BmsGame_load( EnginePath_get() ) ) {
+		static bool reported = false;
+		if ( !reported )
+			globalErrorStream() << "Black Mesa's libraries (" << EnginePath_get() << "bin/) could not be loaded:\n" << BmsGame_error();
+		reported = true;
+		return -1;
+	}
+	return BmsVpk_open( dirVpk );
 }
 
 class RadiantCoreAPI
@@ -170,6 +183,11 @@ public:
 
 		// erysdren: get Qt main window
 		m_radiantcore.getMainWindow = getMainWindow;
+		m_radiantcore.bmsVpkOpen = bmsVpkOpen;
+		m_radiantcore.bmsVpkClose = BmsVpk_close;
+		m_radiantcore.bmsVpkContains = BmsVpk_contains;
+		m_radiantcore.bmsVpkRead = BmsVpk_read;
+		m_radiantcore.bmsVpkForEach = BmsVpk_forEach;
 
 		m_radiantcore.m_pfnMessageBox = &qt_MessageBox;
 		m_radiantcore.m_pfnFileDialog = &file_dialog;

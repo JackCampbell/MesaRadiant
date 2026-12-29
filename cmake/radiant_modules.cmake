@@ -45,8 +45,6 @@ radiant_add_module(archive
 	SOURCES
 		${PROJECT_SOURCE_DIR}/modules/archive/archive.cpp
 		${PROJECT_SOURCE_DIR}/modules/archive/plugin.cpp
-	DEPENDENCIES
-		sourcepp::vpkpp
 )
 
 radiant_add_module(archivewad

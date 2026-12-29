@@ -191,6 +191,7 @@ qt_add_executable(radiant WIN32
 	${PROJECT_SOURCE_DIR}/radiant/pluginmanager.cpp
 	${PROJECT_SOURCE_DIR}/radiant/pluginmenu.cpp
 	${PROJECT_SOURCE_DIR}/radiant/plugin.cpp
+	${PROJECT_SOURCE_DIR}/radiant/bmsgame.cpp
 	${PROJECT_SOURCE_DIR}/radiant/plugintoolbar.cpp
 	${PROJECT_SOURCE_DIR}/radiant/points.cpp
 	${PROJECT_SOURCE_DIR}/radiant/preferencedictionary.cpp
@@ -224,6 +225,22 @@ qt_add_executable(radiant WIN32
 )
 
 radiant_add_common(radiant)
+
+# MesaRadiant: radiant/bmsgame.cpp uses Black Mesa's own libraries (<engine path>/bin) through the Source SDK
+# headers of the source tree they are built from; that tree is not part of this repository
+set(MESARADIANT_SOURCE_SDK "" CACHE PATH "Black Mesa source tree whose public/ headers match the game's bin/ libraries")
+if(NOT EXISTS "${MESARADIANT_SOURCE_SDK}/public/filesystem.h")
+	message(FATAL_ERROR "Set MESARADIANT_SOURCE_SDK to the Black Mesa source tree (the folder with public/filesystem.h)")
+endif()
+find_path(LZMA_INCLUDE_DIR lzma.h REQUIRED)
+set_source_files_properties(${PROJECT_SOURCE_DIR}/radiant/bmsgame.cpp
+	PROPERTIES
+		INCLUDE_DIRECTORIES "${MESARADIANT_SOURCE_SDK}/common;${MESARADIANT_SOURCE_SDK}/public;${MESARADIANT_SOURCE_SDK}/public/tier0;${MESARADIANT_SOURCE_SDK}/public/tier1;${LZMA_INCLUDE_DIR}"
+		COMPILE_DEFINITIONS "OSX=1;_OSX=1;POSIX=1;_POSIX=1;PLATFORM_POSIX=1;PLATFORM_64BITS=1;PLATFORM_ARM64=1;GNUC;COMPILER_GCC;NO_HOOK_MALLOC;NO_MEMOVERRIDE_NEW_DELETE;OVERRIDE_V_DEFINES;VPCGAMECAPS=VALVE;SOURCE1=1;NDEBUG"
+		COMPILE_OPTIONS "-std=gnu++17;-fsigned-char;-w;-Wno-dynamic-exception-spec;-U_DEBUG"
+		SKIP_PRECOMPILE_HEADERS ON
+		SKIP_UNITY_BUILD_INCLUSION ON
+)
 
 file(GLOB RADIANT_RESOURCES "${PROJECT_SOURCE_DIR}/resources/*")
 qt_add_resources(radiant "radiant"

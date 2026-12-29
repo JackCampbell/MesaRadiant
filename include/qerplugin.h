@@ -26,6 +26,9 @@
 #pragma once
 
 #include "generic/constant.h"
+#include <cstddef>
+#include <functional>
+#include <vector>
 #include "generic/vector.h"
 
 
@@ -150,6 +153,13 @@ struct _QERFuncTable_1
 
 	// erysdren: get Qt main window
 	QWidget* ( *getMainWindow )();
+
+	// MesaRadiant: a VPK read through Black Mesa's own file system (bin/filesystem_stdio.so); see radiant/bmsgame.h
+	int ( *bmsVpkOpen )( const char* dirVpk ); // -1: the game's libraries or the VPK could not be loaded
+	void ( *bmsVpkClose )( int vpk );
+	bool ( *bmsVpkContains )( int vpk, const char* name );
+	bool ( *bmsVpkRead )( int vpk, const char* name, std::vector<std::byte>& out );
+	void ( *bmsVpkForEach )( int vpk, const char* root, const std::function<void( const char* )>& visit );
 
 	// Qt functions
 	PFN_QERAPP_MESSAGEBOX m_pfnMessageBox;
