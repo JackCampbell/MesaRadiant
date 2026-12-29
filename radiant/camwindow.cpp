@@ -2371,6 +2371,118 @@ static void RenderWater_set( bool value ){
 static void RenderWaterToggle(){
 	RenderWater_set( !g_renderWater );
 }
+
+// View > Camera > Compiled Lighting: the lightmaps vrad baked into the map's last compile (the .bsp beside the map
+// file, else in <game>/maps), read by the game's vrad_dll.so (bmsgame.cpp) and laid over the 3D view's faces;
+// read again when the .bsp changes. Faces moved since that compile show the old light where they were.
+// ponytail: world faces only (brush entities and static props unlit), light style 0, no bump directions
+#include "bmsgame.h"
+#include "os/path.h"
+#include <sys/stat.h>
+bool g_renderLightmaps = false;
+ToggleItem g_render_lightmaps_item{ BoolExportCaller( g_renderLightmaps ) };
+static void RenderLightmaps_set( bool value ){
+	g_renderLightmaps = value;
+	g_render_lightmaps_item.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void RenderLightmapsToggle(){
+	RenderLightmaps_set( !g_renderLightmaps );
+}
+static struct
+{
+	std::string path;
+	std::int64_t mtime = 0;
+	BmsLightmaps data;
+	GLuint texture = 0, buffer = 0;
+	bool checked = false, uploaded = false;
+} g_lightmaps;
+static std::int64_t Lightmaps_mtime( const std::string& path ){
+	struct stat st;
+	return stat( path.c_str(), &st ) == 0 ? std::int64_t( st.st_mtimespec.tv_sec ) * 1000000000 + st.st_mtimespec.tv_nsec : 0;
+}
+static void Lightmaps_draw(){
+	// the newest of the compile's .bsp and the copy in maps/
+	const char* mapName = Map_Name( g_map );
+	std::string path;
+	std::int64_t mtime = 0;
+	const std::string base( mapName, path_get_filename_base_end( mapName ) );
+	for ( std::string candidate : { base + ".bsp", std::string( EnginePath_get() ) + gamename_get() + "/maps/" + path_get_filename_start( base.c_str() ) + ".bsp" } )
+		if ( const std::int64_t time = Lightmaps_mtime( candidate ); time > mtime ) {
+			path = candidate;
+			mtime = time;
+		}
+	if ( !g_lightmaps.checked || path != g_lightmaps.path || mtime != g_lightmaps.mtime ) {
+		g_lightmaps.checked = true;
+		g_lightmaps.path = path;
+		g_lightmaps.mtime = mtime;
+		g_lightmaps.uploaded = false;
+		g_lightmaps.data = {};
+		if ( path.empty() )
+			globalWarningStream() << "Compiled Lighting: " << path_get_filename_start( mapName ) << " has not been compiled (no .bsp)\n";
+		else if ( !BmsGame_load( EnginePath_get() ) || !BmsGame_loadLightmaps( path.c_str(), g_lightmaps.data ) )
+			globalErrorStream() << "Compiled Lighting: " << BmsGame_error();
+		else
+			globalOutputStream() << "Compiled Lighting: " << g_lightmaps.data.faces << " faces' " << ( g_lightmaps.data.hdr ? "HDR" : "LDR" )
+			                     << " lightmaps from " << path.c_str() << " (vrad_dll.so)\n";
+	}
+	if ( g_lightmaps.data.vertices.empty() )
+		return;
+	if ( !g_lightmaps.uploaded ) {
+		if ( g_lightmaps.texture == 0 )
+			gl().glGenTextures( 1, &g_lightmaps.texture );
+		gl().glBindTexture( GL_TEXTURE_2D, g_lightmaps.texture );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+		gl().glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA, g_lightmaps.data.width, g_lightmaps.data.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_lightmaps.data.rgba.data() );
+		if ( g_lightmaps.buffer == 0 )
+			gl().glGenBuffers( 1, &g_lightmaps.buffer );
+		gl().glBindBuffer( GL_ARRAY_BUFFER, g_lightmaps.buffer );
+		gl().glBufferData( GL_ARRAY_BUFFER, g_lightmaps.data.vertices.size() * sizeof( float ), g_lightmaps.data.vertices.data(), GL_STATIC_DRAW );
+		gl().glBindBuffer( GL_ARRAY_BUFFER, 0 );
+		g_lightmaps.uploaded = true;
+	}
+	// the faces already drawn, times twice the lightmap (the game's overbright), where the drawn depth is
+	gl().glUseProgram( 0 );
+	gl().glActiveTexture( GL_TEXTURE0 );
+	gl().glClientActiveTexture( GL_TEXTURE0 );
+	gl().glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+	gl().glDisable( GL_LIGHTING );
+	gl().glDisable( GL_FOG );
+	gl().glDisable( GL_CULL_FACE );
+	gl().glDisable( GL_ALPHA_TEST );
+	gl().glDisable( GL_POLYGON_STIPPLE );
+	gl().glEnable( GL_TEXTURE_2D );
+	gl().glBindTexture( GL_TEXTURE_2D, g_lightmaps.texture );
+	gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE );
+	gl().glEnable( GL_DEPTH_TEST );
+	gl().glDepthFunc( GL_LEQUAL );
+	gl().glDepthMask( GL_FALSE );
+	gl().glEnable( GL_POLYGON_OFFSET_FILL );
+	gl().glPolygonOffset( -1, -4 );
+	gl().glEnable( GL_BLEND );
+	gl().glBlendFunc( GL_DST_COLOR, GL_SRC_COLOR );
+	gl().glColor4f( 1, 1, 1, 1 );
+	gl().glDisableClientState( GL_COLOR_ARRAY );
+	gl().glDisableClientState( GL_NORMAL_ARRAY );
+	gl().glEnableClientState( GL_VERTEX_ARRAY );
+	gl().glEnableClientState( GL_TEXTURE_COORD_ARRAY );
+	gl().glBindBuffer( GL_ARRAY_BUFFER, g_lightmaps.buffer );
+	gl().glVertexPointer( 3, GL_FLOAT, 5 * sizeof( float ), nullptr );
+	gl().glTexCoordPointer( 2, GL_FLOAT, 5 * sizeof( float ), reinterpret_cast<const void*>( 3 * sizeof( float ) ) );
+	gl().glDrawArrays( GL_TRIANGLES, 0, GLsizei( g_lightmaps.data.vertices.size() / 5 ) );
+	gl().glBindBuffer( GL_ARRAY_BUFFER, 0 );
+	gl().glDisableClientState( GL_TEXTURE_COORD_ARRAY );
+	gl().glDisable( GL_POLYGON_OFFSET_FILL );
+	gl().glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+	gl().glDisable( GL_BLEND );
+	gl().glDisable( GL_TEXTURE_2D );
+	gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE );
+	gl().glDepthMask( GL_TRUE );
+}
 // the env_fog_controller the game fogs the map with: an enabled one, the master (spawnflags 1) first
 // Render Light: the map's lights as vrad reads them (utils/vrad/lightmap.cpp ParseLightGeneric, ParseLightSpot,
 // SetLightFalloffParams; public/map_utils.cpp SetupLightNormalFromProps), gathered again when the scene changes
@@ -2852,6 +2964,9 @@ void CamWnd::Cam_Draw(){
 		g_lightPreview.on = false;
 		ShaderCache_setFog( false );
 	}
+
+	if ( g_renderLightmaps && m_Camera.draw_mode != cd_wire && m_Camera.draw_mode != cd_lighting )
+		Lightmaps_draw();
 
 	// prepare for 2d stuff
 	gl().glColor4f( 1, 1, 1, 1 );
@@ -3493,6 +3608,7 @@ void CamWnd_Construct(){
 	GlobalToggles_insert( "RenderShadows", makeCallbackF( RenderShadowsToggle ), ToggleItem::AddCallbackCaller( g_render_shadows_item ) );
 	GlobalToggles_insert( "RenderMaterials", makeCallbackF( RenderMaterialsToggle ), ToggleItem::AddCallbackCaller( g_render_materials_item ) );
 	GlobalToggles_insert( "RenderWater", makeCallbackF( RenderWaterToggle ), ToggleItem::AddCallbackCaller( g_render_water_item ) );
+	GlobalToggles_insert( "RenderLightmaps", makeCallbackF( RenderLightmapsToggle ), ToggleItem::AddCallbackCaller( g_render_lightmaps_item ) );
 	GlobalCommands_insert( "CameraFieldOfView", makeCallbackF( Camera_fieldOfViewDialog ) );
 	GlobalToggles_insert( "ShowWorkzone3d", makeCallbackF( ShowWorkzone3dToggle ), ToggleItem::AddCallbackCaller( g_show_workzone3d ) );
 	GlobalToggles_insert( "ShowSize3d", makeCallbackF( ShowSize3dToggle ), ToggleItem::AddCallbackCaller( g_show_size3d ) );
@@ -3525,6 +3641,7 @@ void CamWnd_Construct(){
 	GlobalPreferenceSystem().registerPreference( "CameraRenderShadows", BoolImportStringCaller( g_renderShadows ), BoolExportStringCaller( g_renderShadows ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderMaterials", BoolImportStringCaller( g_renderMaterials ), BoolExportStringCaller( g_renderMaterials ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderWater", BoolImportStringCaller( g_renderWater ), BoolExportStringCaller( g_renderWater ) );
+	GlobalPreferenceSystem().registerPreference( "CameraRenderLightmaps", BoolImportStringCaller( g_renderLightmaps ), BoolExportStringCaller( g_renderLightmaps ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderFog", BoolImportStringCaller( g_camwindow_globals_private.m_bRenderFog ), BoolExportStringCaller( g_camwindow_globals_private.m_bRenderFog ) );
 	GlobalPreferenceSystem().registerPreference( "CameraShowFps", BoolImportStringCaller( g_camwindow_globals_private.m_bShowFps ), BoolExportStringCaller( g_camwindow_globals_private.m_bShowFps ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderSkybox", BoolImportStringCaller( g_camwindow_globals_private.m_bRenderSkybox ), BoolExportStringCaller( g_camwindow_globals_private.m_bRenderSkybox ) );

@@ -12,7 +12,7 @@ the open-source Radiant editor for idTech, Source and GoldSrc games, which itsel
 
 > **Branch `source-library`:** this branch does not use [sourcepp](https://github.com/craftablescience/sourcepp).
 > VPKs are read through Black Mesa's own `bin/filesystem_stdio.so`, `scenes.image` through its `liblzma.5.dylib`,
-> and *Entity → Physics* simulates with its `vphysics.so`,
+> *Entity → Physics* simulates with its `vphysics.so`, and *Compiled Lighting* reads a compiled map with its `vrad_dll.so`,
 > so the editor needs a Black Mesa install to read game files. The game's libraries export only `CreateInterface`,
 > so VTF, KeyValues (VMF, VMT, gameinfo), FGD, binary DMX (`.pcf`) and MDL/VVD/VTX are read by the editor's own code,
 > written from the layouts in the engine's headers. The q3map2 tools are not built: Black Mesa maps are compiled with
@@ -130,6 +130,10 @@ To keep the settings next to the editor (a portable copy), create an empty `sett
 - Filters: nodraw, hint, invisible; **Game View** (hides editor-only entities, sprites, helpers and tool brushes).
 - Render toggles (toolbar and *View → Camera*): sky, water, fog, lights, materials, animated models; ranges for light and
   animation; FPS counter with 30 s average/min/max.
+- *Compiled Lighting* (toolbar and *View → Camera*, `source-library` branch): the lightmaps `vrad` baked into the
+  map's last compile (the `.bsp` beside the `.vmf`, else in `<game>/maps`), read by the game's `vrad_dll.so`, laid
+  over the 3D view's world brushes and displacements; read again after each compile. Brush entities and static props
+  are not lit by it; faces moved since the compile show the old light.
 - Q3Radiant camera controls (preference): mouse look, A/Z/D/C, Ctrl+right drag, adjustable move/turn speed;
   Shift+click selects (whole func_ group), Shift+Alt+click cycles, Ctrl+Alt+click picks one brush; Alt+U ungroups;
   Shift+Ctrl+middle click pastes the face's surface (with material); Shift+Ctrl+click selects a face and its material in Textures.

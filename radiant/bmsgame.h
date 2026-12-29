@@ -6,6 +6,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <cstdint>
 
 // MesaRadiant: Black Mesa's own libraries (<engine path>/bin/*.so), loaded when first needed.
 // Only their interfaces are used (CreateInterface); see bmsgame.cpp.
@@ -49,3 +50,16 @@ void sleep( int object ); // stopped and asleep (the game's PhysForceRagdollToSl
 void simulate( float seconds );
 void matrix( int object, float out[12] );
 }
+
+// the lightmaps vrad baked into a compiled map, read by the game's vrad_dll.so: the world's lit faces (brushes and
+// displacements) as triangles, x y z u v per vertex, u v into one atlas of their luxels (rgba, half the light so
+// a 2x modulate shows up to twice as bright); false (and BmsGame_error) when the .bsp can not be read
+struct BmsLightmaps
+{
+	int width = 0, height = 0;
+	std::vector<std::uint8_t> rgba;
+	std::vector<float> vertices;
+	int faces = 0;
+	bool hdr = false;
+};
+bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out );

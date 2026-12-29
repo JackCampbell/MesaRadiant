@@ -974,6 +974,7 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 		create_check_menu_item_with_mnemonic( submenu, "Render Skybox", "RenderSkybox" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Fog", "RenderFog" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Water", "RenderWater" );
+		create_check_menu_item_with_mnemonic( submenu, "Compiled Lighting", "RenderLightmaps" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Material", "RenderMaterials" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Light", "RenderLight" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Shadows", "RenderShadows" );
@@ -1428,6 +1429,7 @@ static void create_render_toolbar( QToolBar *toolbar ){
 	toolbar_append_toggle_button( toolbar, "Game View (Ctrl+Shift+G): only what the game draws", "game_view.png", "FilterGameView" );
 	toolbar_append_toggle_button( toolbar, "Render Sky: toolsskybox faces show the map's skyname", "render_sky.png", "RenderSkybox" );
 	toolbar_append_toggle_button( toolbar, "Render Water: all water as in game", "render_water.png", "RenderWater" );
+	toolbar_append_toggle_button( toolbar, "Compiled Lighting: the lightmaps of the map's last compile (vrad_dll.so)", "render_lightmaps.png", "RenderLightmaps" );
 	toolbar_append_toggle_button( toolbar, "Render Material: every moving material plays", "render_material.png", "RenderMaterials" );
 	toolbar_append_toggle_button( toolbar, "Render Light: the map's lights", "render_light.png", "RenderLight" );
 	toolbar_append_toggle_button( toolbar, "Render Shadows: the sun's (light_environment) shadows, with Render Light", "render_shadows.png", "RenderShadows" );

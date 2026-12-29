@@ -458,3 +458,246 @@ void bmsphys::matrix( int object, float out[12] ){
 		for ( int c = 0; c < 4; ++c )
 			out[r * 4 + c] = m[r][c];
 }
+
+// Compiled lighting: vrad_dll.so's own BSP loader (utils/common/bsplib.cpp LoadBSPFile, which reads Black Mesa's
+// lumps, compressed ones too) fills the tool's globals; the library exports only CreateInterface, so they are found
+// by name in its symbol table. Its IVRadDLL::Init is not used: that starts a whole vrad run (log file, spew, lights).
+#include "bspfile.h"
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <sys/stat.h>
+#include <algorithm>
+#include <cmath>
+
+namespace
+{
+void* localSymbol( const char* image, const char* name ){
+	const std::string suffix = std::string( "/" ) + image, want = std::string( "_" ) + name;
+	for ( uint32_t i = 0; i < _dyld_image_count(); ++i ) {
+		const std::string path = _dyld_get_image_name( i );
+		if ( path.size() < suffix.size() || path.compare( path.size() - suffix.size(), suffix.size(), suffix ) != 0 )
+			continue;
+		auto* header = reinterpret_cast<const mach_header_64*>( _dyld_get_image_header( i ) );
+		const intptr_t slide = _dyld_get_image_vmaddr_slide( i );
+		const segment_command_64* linkedit = nullptr;
+		const symtab_command* symtab = nullptr;
+		auto* command = reinterpret_cast<const load_command*>( header + 1 );
+		for ( uint32_t c = 0; c < header->ncmds; ++c, command = reinterpret_cast<const load_command*>( reinterpret_cast<const char*>( command ) + command->cmdsize ) ) {
+			if ( command->cmd == LC_SEGMENT_64 && strcmp( reinterpret_cast<const segment_command_64*>( command )->segname, SEG_LINKEDIT ) == 0 )
+				linkedit = reinterpret_cast<const segment_command_64*>( command );
+			else if ( command->cmd == LC_SYMTAB )
+				symtab = reinterpret_cast<const symtab_command*>( command );
+		}
+		if ( !linkedit || !symtab )
+			return nullptr;
+		const char* base = reinterpret_cast<const char*>( linkedit->vmaddr + slide - linkedit->fileoff );
+		auto* symbols = reinterpret_cast<const nlist_64*>( base + symtab->symoff );
+		const char* strings = base + symtab->stroff;
+		for ( uint32_t s = 0; s < symtab->nsyms; ++s )
+			if ( ( symbols[s].n_type & N_STAB ) == 0 && ( symbols[s].n_type & N_TYPE ) == N_SECT && want == strings + symbols[s].n_un.n_strx )
+				return reinterpret_cast<void*>( symbols[s].n_value + slide );
+		return nullptr;
+	}
+	return nullptr;
+}
+
+// vrad's Error() ends the process: what it would refuse is refused here first
+bool bspReadable( const char* path ){
+	FILE* file = fopen( path, "rb" );
+	if ( !file )
+		return false;
+	dheader_t header;
+	const bool read = fread( &header, sizeof( header ), 1, file ) == 1;
+	fseek( file, 0, SEEK_END );
+	const long size = ftell( file );
+	fclose( file );
+	if ( !read || header.ident != IDBSPHEADER || header.version < MINBSPVERSION || header.version > BSPVERSION )
+		return false;
+	for ( const lump_t& lump : header.lumps )
+		if ( lump.fileofs < 0 || lump.filelen < 0 || long( lump.fileofs ) + lump.filelen > size )
+			return false;
+	return header.lumps[LUMP_FACES].version == LUMP_FACES_VERSION
+	    && ( header.lumps[LUMP_LIGHTING].filelen == 0 || header.lumps[LUMP_LIGHTING].version == LUMP_LIGHTING_VERSION )
+	    && ( header.lumps[LUMP_LIGHTING_HDR].filelen == 0 || header.lumps[LUMP_LIGHTING_HDR].version == LUMP_LIGHTING_VERSION );
+}
+
+struct Rect { int face, w, h, x = 0, y = 0; };
+}
+
+bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
+	out = {};
+	if ( !g_fs ) {
+		g_error = "the game's filesystem_stdio.so is not loaded\n";
+		return false;
+	}
+	static bool opened = false;
+	if ( !opened ) {
+		opened = true;
+		if ( !openLibrary( g_bin, "vrad_dll.so" ) )
+			return false;
+	}
+	auto** fileSystem = static_cast<IBaseFileSystem**>( localSymbol( "vrad_dll.so", "g_pFileSystem" ) );
+	auto** fullFileSystem = static_cast<IFileSystem**>( localSymbol( "vrad_dll.so", "g_pFullFileSystem" ) );
+	auto load = reinterpret_cast<void(*)( const char* )>( localSymbol( "vrad_dll.so", "_Z11LoadBSPFilePKc" ) );
+	auto* numFaces = static_cast<int*>( localSymbol( "vrad_dll.so", "numfaces" ) );
+	auto* numFacesHdr = static_cast<int*>( localSymbol( "vrad_dll.so", "numfaces_hdr" ) );
+	auto* faces = static_cast<dface_t*>( localSymbol( "vrad_dll.so", "dfaces" ) );
+	auto* facesHdr = static_cast<dface_t*>( localSymbol( "vrad_dll.so", "dfaces_hdr" ) );
+	auto* models = static_cast<dmodel_t*>( localSymbol( "vrad_dll.so", "dmodels" ) );
+	auto* vertexes = static_cast<dvertex_t*>( localSymbol( "vrad_dll.so", "dvertexes" ) );
+	auto* edges = static_cast<dedge_t*>( localSymbol( "vrad_dll.so", "dedges" ) );
+	auto* surfedges = static_cast<int*>( localSymbol( "vrad_dll.so", "dsurfedges" ) );
+	auto* texinfo = static_cast<CUtlVector<texinfo_t>*>( localSymbol( "vrad_dll.so", "texinfo" ) );
+	auto* lightLdr = static_cast<CUtlVector<byte>*>( localSymbol( "vrad_dll.so", "dlightdataLDR" ) );
+	auto* lightHdr = static_cast<CUtlVector<byte>*>( localSymbol( "vrad_dll.so", "dlightdataHDR" ) );
+	auto* dispinfo = static_cast<CUtlVector<ddispinfo_t>*>( localSymbol( "vrad_dll.so", "g_dispinfo" ) );
+	auto* dispVerts = static_cast<CUtlVector<CDispVert>*>( localSymbol( "vrad_dll.so", "g_DispVerts" ) );
+	if ( !fileSystem || !fullFileSystem || !load || !numFaces || !numFacesHdr || !faces || !facesHdr || !models || !vertexes
+	  || !edges || !surfedges || !texinfo || !lightLdr || !lightHdr || !dispinfo || !dispVerts ) {
+		g_error = "vrad_dll.so: its BSP loader was not found\n";
+		return false;
+	}
+	if ( !bspReadable( bspPath ) ) {
+		g_error = std::string( bspPath ) + ": not a Black Mesa .bsp (VBSP version " + std::to_string( BSPVERSION ) + ")\n";
+		return false;
+	}
+	*fileSystem = g_fs;
+	*fullFileSystem = g_fs;
+	load( bspPath );
+
+	out.hdr = lightHdr->Count() > 0 && *numFacesHdr > 0;
+	const CUtlVector<byte>& light = out.hdr ? *lightHdr : *lightLdr;
+	const dface_t* lit = out.hdr ? facesHdr : faces;
+	const int count = out.hdr ? *numFacesHdr : *numFaces;
+	if ( light.Count() == 0 ) {
+		g_error = std::string( bspPath ) + ": no lighting (vrad has not run on it)\n";
+		return false;
+	}
+
+	// the world's faces (brush entities are drawn where their entity puts them: not here) that have a lightmap
+	std::vector<Rect> rects;
+	const int last = std::min( count, models[0].firstface + models[0].numfaces );
+	for ( int i = models[0].firstface; i < last; ++i ) {
+		const dface_t& face = lit[i];
+		if ( face.lightofs < 0 || face.styles[0] == 255 || face.texinfo < 0 || face.texinfo >= texinfo->Count() || face.numedges < 3 )
+			continue;
+		if ( ( *texinfo )[face.texinfo].flags & ( SURF_SKY | SURF_NODRAW | SURF_NOLIGHT ) )
+			continue;
+		const int w = face.m_LightmapTextureSizeInLuxels[0] + 1, h = face.m_LightmapTextureSizeInLuxels[1] + 1;
+		if ( w <= 0 || h <= 0 || face.lightofs + w * h * 4 > light.Count() )
+			continue;
+		if ( face.dispinfo >= 0 && ( face.dispinfo >= dispinfo->Count() || face.numedges != 4 ) )
+			continue;
+		rects.push_back( { i, w, h } );
+	}
+	if ( rects.empty() ) {
+		g_error = std::string( bspPath ) + ": no lit world faces\n";
+		return false;
+	}
+
+	// one atlas, rows of lightmaps tallest first, each with a 1 luxel border of its own edge (no bleeding when filtered)
+	std::vector<Rect*> order;
+	for ( Rect& rect : rects )
+		order.push_back( &rect );
+	std::sort( order.begin(), order.end(), []( const Rect* a, const Rect* b ){ return a->h > b->h; } );
+	std::size_t area = 0;
+	int widest = 0;
+	for ( const Rect& rect : rects ) {
+		area += std::size_t( rect.w + 2 ) * ( rect.h + 2 );
+		widest = std::max( widest, rect.w + 2 );
+	}
+	out.width = std::max( widest, 256 );
+	while ( std::size_t( out.width ) * out.width < area )
+		out.width *= 2;
+	int x = 0, y = 0, row = 0;
+	for ( Rect* rect : order ) {
+		if ( x + rect->w + 2 > out.width ) {
+			x = 0;
+			y += row;
+			row = 0;
+		}
+		rect->x = x;
+		rect->y = y;
+		x += rect->w + 2;
+		row = std::max( row, rect->h + 2 );
+	}
+	out.height = y + row;
+	out.rgba.assign( std::size_t( out.width ) * out.height * 4, 0 );
+
+	const auto luxel = []( const byte* sample, std::uint8_t* pixel ){
+		// ColorRGBExp32: linear light, 1 = white; shown in gamma (as the game's 2.2), halved for the 2x modulate
+		const float scale = std::ldexp( 1.f, static_cast<signed char>( sample[3] ) ) / 255.f;
+		for ( int c = 0; c < 3; ++c )
+			pixel[c] = std::uint8_t( std::min( 255.f, std::pow( std::max( 0.f, sample[c] * scale ), 1 / 2.2f ) * 127.5f + 0.5f ) );
+		pixel[3] = 255;
+	};
+	const auto corner = [&]( const dface_t& face, int k ) -> Vector {
+		const int edge = surfedges[face.firstedge + k];
+		return vertexes[edge >= 0 ? edges[edge].v[0] : edges[-edge].v[1]].point;
+	};
+	const auto vertex = [&]( const Vector& p, float u, float v ){
+		out.vertices.insert( out.vertices.end(), { p.x, p.y, p.z, u / out.width, v / out.height } );
+	};
+	for ( const Rect& rect : rects ) {
+		const dface_t& face = lit[rect.face];
+		const byte* samples = &light[face.lightofs]; // the first lightmap of style 0: the flat one when bumped
+		for ( int py = 0; py < rect.h + 2; ++py )
+			for ( int px = 0; px < rect.w + 2; ++px ) {
+				const int lx = std::clamp( px - 1, 0, rect.w - 1 ), ly = std::clamp( py - 1, 0, rect.h - 1 );
+				luxel( samples + ( ly * rect.w + lx ) * 4, &out.rgba[( std::size_t( rect.y + py ) * out.width + rect.x + px ) * 4] );
+			}
+		const float ox = rect.x + 1, oy = rect.y + 1;
+		const texinfo_t& info = ( *texinfo )[face.texinfo];
+		if ( face.dispinfo < 0 ) {
+			// a luxel's centre is at whole lightmap coordinates (bsplib's CalcFaceExtents)
+			const auto uv = [&]( const Vector& p, int axis ){
+				const float* vec = info.lightmapVecsLuxelsPerWorldUnits[axis];
+				return p.x * vec[0] + p.y * vec[1] + p.z * vec[2] + vec[3] - face.m_LightmapTextureMinsInLuxels[axis] + 0.5f;
+			};
+			const Vector first = corner( face, 0 );
+			for ( int k = 1; k + 1 < face.numedges; ++k ) {
+				const Vector b = corner( face, k ), c = corner( face, k + 1 );
+				vertex( first, ox + uv( first, 0 ), oy + uv( first, 1 ) );
+				vertex( b, ox + uv( b, 0 ), oy + uv( b, 1 ) );
+				vertex( c, ox + uv( c, 0 ), oy + uv( c, 1 ) );
+			}
+		}
+		else {
+			// as public/builddisp.cpp: the corners from the one nearest startPosition, the grid between the opposite
+			// edges 0-1 and 3-2, each vertex moved along its field; luxels from (0.5, 0.5) at corner 0 to the far corner
+			const ddispinfo_t& disp = ( *dispinfo )[face.dispinfo];
+			Vector points[4];
+			int start = 0;
+			float nearest = FLT_MAX;
+			for ( int k = 0; k < 4; ++k ) {
+				const float d = ( corner( face, k ) - disp.startPosition ).LengthSqr();
+				if ( d < nearest ) {
+					nearest = d;
+					start = k;
+				}
+			}
+			for ( int k = 0; k < 4; ++k )
+				points[k] = corner( face, ( k + start ) % 4 );
+			const int n = ( 1 << disp.power ) + 1;
+			if ( disp.m_iDispVertStart < 0 || disp.m_iDispVertStart + n * n > dispVerts->Count() )
+				continue;
+			std::vector<std::array<float, 5>> grid( n * n );
+			const float U = face.m_LightmapTextureSizeInLuxels[0], V = face.m_LightmapTextureSizeInLuxels[1];
+			for ( int i = 0; i < n; ++i )
+				for ( int j = 0; j < n; ++j ) {
+					const float fi = float( i ) / ( n - 1 ), fj = float( j ) / ( n - 1 );
+					const Vector a = points[0] + ( points[1] - points[0] ) * fi, b = points[3] + ( points[2] - points[3] ) * fi;
+					const CDispVert& field = ( *dispVerts )[disp.m_iDispVertStart + i * n + j];
+					const Vector p = a + ( b - a ) * fj + field.m_vVector * field.m_flDist;
+					grid[i * n + j] = { p.x, p.y, p.z, ox + 0.5f + U * fj, oy + 0.5f + V * fi };
+				}
+			for ( int i = 0; i + 1 < n; ++i )
+				for ( int j = 0; j + 1 < n; ++j )
+					for ( int k : { i * n + j, ( i + 1 ) * n + j, ( i + 1 ) * n + j + 1, i * n + j, ( i + 1 ) * n + j + 1, i * n + j + 1 } )
+						vertex( Vector( grid[k][0], grid[k][1], grid[k][2] ), grid[k][3], grid[k][4] );
+		}
+		++out.faces;
+	}
+	return true;
+}
