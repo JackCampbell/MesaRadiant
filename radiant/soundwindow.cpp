@@ -1,6 +1,7 @@
 // Sound Browser: the game's sound files (sound/*.wav|mp3) and soundscript entries (scripts/game_sounds_manifest.txt),
 // played by an in-process mixer on macOS (afplay for what it can't decode; ffplay elsewhere), and a button that writes the chosen one into the selected entities' "message" (ambient_generic).
 
+#include "bmsgame.h"
 #include "kvtext.h"
 #include "iarchive.h"
 #include "idatastream.h"
@@ -296,7 +297,9 @@ bool gameWrite( const std::string& file, const std::string& text ){
 	if ( !disk.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
 		return false;
 	disk.write( text.c_str() );
+	disk.close();
 	globalOutputStream() << "Sound Browser: wrote " << gameDiskPath( file ).c_str() << '\n';
+	BmsSounds_reload(); // the game's soundscripts again, with this file
 	return true;
 }
 // a soundscript file's top-level "name" { ... } block: [begin, end) from the name to past its closing brace
@@ -347,29 +350,24 @@ std::vector<std::string> scriptFiles(){
 }
 const char* const c_newScriptsFile = "scripts/game_sounds_mesaradiant.txt"; // new soundscripts go here, the manifest naming it
 
-// soundscript name -> its first wave, without the leading channel characters (^ ) * # @ etc.); its soundlevel into levels
+// soundscript name -> its first wave, without the leading channel characters (^ ) * # @ etc.); its soundlevel into levels.
+// As the game loads them: Black Mesa's soundemittersystem.so
 std::map<std::string, std::string> loadSoundscripts( std::map<std::string, float>* levels = nullptr ){ // also the choreo preview's, through SoundScripts_load
 	std::map<std::string, std::string> scripts;
-	for ( const std::string& file : scriptFiles() ) {
-		const auto tokens = KeyValues_tokenize( gameText( file ) );
-		int depth = 0;
-		std::string name;
-		for ( std::size_t i = 0; i < tokens.size(); ++i ) {
-			if ( tokens[i] == "{" ) {
-				if ( depth++ == 0 && i > 0 )
-					name = tokens[i - 1];
-			}
-			else if ( tokens[i] == "}" )
-				--depth;
-			else if ( depth > 0 && tokens[i] == "wave" && i + 1 < tokens.size() && scripts[name].empty() ) {
-				std::string wave = tokens[i + 1];
-				wave.erase( 0, wave.find_first_not_of( "^)(*#@<>!?}$" ) );
-				std::replace( wave.begin(), wave.end(), '\\', '/' ); // some scripts write Windows paths
-				scripts[name] = wave;
-			}
-			else if ( depth == 1 && levels != nullptr && i + 1 < tokens.size() && ( string_equal_nocase( tokens[i].c_str(), "soundlevel" ) || string_equal_nocase( tokens[i].c_str(), "attenuation" ) ) )
-				( *levels )[name] = soundlevelOf( tokens[i], tokens[i + 1] );
-		}
+	std::vector<BmsSoundscript> list;
+	if ( !BmsGame_mountGame() || !BmsSounds_list( list ) ) {
+		static bool reported = false;
+		if ( !reported )
+			globalErrorStream() << "Soundscripts: Black Mesa's soundemittersystem.so could not be loaded:\n" << BmsGame_error();
+		reported = true;
+		return scripts;
+	}
+	for ( BmsSoundscript& script : list ) {
+		std::string& wave = scripts[script.name] = std::move( script.wave );
+		wave.erase( 0, wave.find_first_not_of( "^)(*#@<>!?}$" ) );
+		std::replace( wave.begin(), wave.end(), '\\', '/' ); // some scripts write Windows paths
+		if ( levels != nullptr )
+			( *levels )[script.name] = script.soundlevel;
 	}
 	return scripts;
 }

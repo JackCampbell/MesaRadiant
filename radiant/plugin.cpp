@@ -132,6 +132,21 @@ static int bmsVpkOpen( const char* dirVpk ){
 	return BmsVpk_open( dirVpk );
 }
 
+// MesaRadiant: the editor's mounts as the game's "GAME" search path, for the game's sound and scene systems
+// ponytail: set once a session; a mod change needs a restart anyway
+bool BmsGame_mountGame(){
+	static bool mounted = false;
+	if ( mounted )
+		return true;
+	if ( !BmsGame_load( EnginePath_get() ) )
+		return false;
+	std::vector<std::string> mounts;
+	struct Names { std::vector<std::string>* list; void add( const char* name ){ list->emplace_back( name ); } } names{ &mounts };
+	GlobalFileSystem().forEachArchive( MemberCaller<Names, void(const char*), &Names::add>( names ), false );
+	BmsGame_setGamePaths( mounts );
+	return mounted = true;
+}
+
 class RadiantCoreAPI
 {
 	_QERFuncTable_1 m_radiantcore;

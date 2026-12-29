@@ -14,7 +14,9 @@
 #include <strings.h>
 
 #include "filesystem.h"
-#include <lzma.h>
+#include "SoundEmitterSystem/isoundemittersystembase.h"
+#include "scenefilecache/ISceneFileCache.h"
+#include "scenefilecache/SceneImageFile.h"
 
 namespace
 {
@@ -22,14 +24,6 @@ std::string g_error;
 std::string g_bin; // <engine>/bin/
 bool g_tried = false;
 IFileSystem* g_fs = nullptr;
-
-struct Lzma
-{
-	decltype( &lzma_properties_decode ) properties_decode = nullptr;
-	decltype( &lzma_raw_decoder ) raw_decoder = nullptr;
-	decltype( &lzma_code ) code = nullptr;
-	decltype( &lzma_end ) end = nullptr;
-} g_lzma;
 
 std::map<int, std::string> g_vpks; // pathID number -> the .vpk name given to AddSearchPath
 int g_nextVpk = 0;
@@ -64,12 +58,6 @@ bool BmsGame_load( const char* enginePath ){
 			g_fs = nullptr;
 		}
 	}
-	if ( void* lib = openLibrary( bin, "liblzma.5.dylib" ) ) {
-		g_lzma.properties_decode = reinterpret_cast<decltype( g_lzma.properties_decode )>( dlsym( lib, "lzma_properties_decode" ) );
-		g_lzma.raw_decoder = reinterpret_cast<decltype( g_lzma.raw_decoder )>( dlsym( lib, "lzma_raw_decoder" ) );
-		g_lzma.code = reinterpret_cast<decltype( g_lzma.code )>( dlsym( lib, "lzma_code" ) );
-		g_lzma.end = reinterpret_cast<decltype( g_lzma.end )>( dlsym( lib, "lzma_end" ) );
-	}
 	return g_fs != nullptr;
 }
 
@@ -77,16 +65,27 @@ const char* BmsGame_error(){
 	return g_error.c_str();
 }
 
-int BmsVpk_open( const char* dirVpk ){
-	if ( !g_fs )
-		return -1;
-	std::string name = dirVpk; // the file system takes "x.vpk" and opens x_dir.vpk itself, else x.vpk alone
+namespace
+{
+// a mount as AddSearchPath takes it: "x.vpk" for x_dir.vpk (the file system opens x_dir.vpk itself, else x.vpk alone);
+// "" for x_000.vpk, a data file of x_dir.vpk
+std::string searchPathName( std::string name ){
 	const std::size_t size = name.size();
 	if ( size > 8 && name.compare( size - 8, 8, "_dir.vpk" ) == 0 )
 		name.replace( size - 8, 8, ".vpk" );
 	else if ( size > 8 && name[size - 8] == '_' && name.compare( size - 4, 4, ".vpk" ) == 0
 	       && std::isdigit( name[size - 7] ) && std::isdigit( name[size - 6] ) && std::isdigit( name[size - 5] ) )
-		return -1; // x_000.vpk: a data file of x_dir.vpk
+		return {};
+	return name;
+}
+}
+
+int BmsVpk_open( const char* dirVpk ){
+	if ( !g_fs )
+		return -1;
+	const std::string name = searchPathName( dirVpk );
+	if ( name.empty() )
+		return -1;
 	const int vpk = g_nextVpk++;
 	g_fs->AddSearchPath( name.c_str(), pathId( vpk ).c_str() );
 	g_vpks[vpk] = name;
@@ -139,36 +138,6 @@ void BmsVpk_forEach( int vpk, const char* root, const std::function<void( const 
 	if ( !start.empty() && start.back() != '/' )
 		start += '/';
 	walk( start );
-}
-
-bool BmsLzma_decompress( const std::byte* data, std::size_t size, std::vector<std::byte>& out ){
-	// Valve's header: "LZMA", uncompressed size, compressed size, 5 property bytes, then raw LZMA1
-	if ( !g_lzma.code || size < 17 || std::memcmp( data, "LZMA", 4 ) != 0 )
-		return false;
-	uint32_t actual, packed;
-	std::memcpy( &actual, data + 4, 4 );
-	std::memcpy( &packed, data + 8, 4 );
-	if ( 17 + std::size_t( packed ) > size )
-		return false;
-	lzma_filter filters[2] = { { LZMA_FILTER_LZMA1, nullptr }, { LZMA_VLI_UNKNOWN, nullptr } };
-	if ( g_lzma.properties_decode( &filters[0], nullptr, reinterpret_cast<const uint8_t*>( data + 12 ), 5 ) != LZMA_OK )
-		return false;
-	lzma_stream stream = LZMA_STREAM_INIT;
-	const bool started = g_lzma.raw_decoder( &stream, filters ) == LZMA_OK;
-	free( filters[0].options );
-	if ( !started )
-		return false;
-	out.resize( actual );
-	stream.next_in = reinterpret_cast<const uint8_t*>( data + 17 );
-	stream.avail_in = packed;
-	stream.next_out = reinterpret_cast<uint8_t*>( out.data() );
-	stream.avail_out = actual;
-	lzma_ret ret = LZMA_OK;
-	while ( ret == LZMA_OK && stream.avail_out > 0 ) // stops with LZMA_BUF_ERROR when nothing is left to decode
-		ret = g_lzma.code( &stream, LZMA_RUN );
-	const bool ok = stream.total_out == actual; // raw LZMA1 has no end marker: done when the size is reached
-	g_lzma.end( &stream );
-	return ok;
 }
 
 // physics: vphysics.so, created as the game's physics.cpp / physics_shared.cpp / ragdoll_shared.cpp do
@@ -700,4 +669,121 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 		++out.faces;
 	}
 	return true;
+}
+
+// ---- the game's "GAME" search path, soundemittersystem.so, scenefilecache.so
+
+namespace
+{
+void* gameFactory( const char* name, int* rc ){ // what the game's systems connect to: the editor's file system instance
+	const bool fs = g_fs && std::strcmp( name, FILESYSTEM_INTERFACE_VERSION ) == 0;
+	if ( rc )
+		*rc = fs ? IFACE_OK : IFACE_FAILED;
+	return fs ? g_fs : nullptr;
+}
+template<typename System>
+System* gameSystem( const char* library, const char* version ){
+	void* lib = g_fs ? openLibrary( g_bin, library ) : nullptr;
+	const auto create = lib ? reinterpret_cast<CreateInterfaceFn>( dlsym( lib, "CreateInterface" ) ) : nullptr;
+	auto* system = create ? static_cast<System*>( create( version, nullptr ) ) : nullptr;
+	if ( !system || !system->Connect( gameFactory ) || system->Init() != INIT_OK ) {
+		g_error += std::string( library ) + ": no " + version + "\n";
+		return nullptr;
+	}
+	return system;
+}
+ISoundEmitterSystemBase* g_sounds = nullptr;
+bool g_soundsTried = false;
+ISceneFileCache* g_scenes = nullptr;
+bool g_scenesTried = false;
+
+ISoundEmitterSystemBase* sounds(){
+	if ( !g_soundsTried ) {
+		g_soundsTried = true;
+		g_sounds = gameSystem<ISoundEmitterSystemBase>( "soundemittersystem.so", SOUNDEMITTERSYSTEM_INTERFACE_VERSION );
+		if ( g_sounds && !g_sounds->ModInit() ) {
+			g_error += "soundemittersystem.so: scripts/game_sounds_manifest.txt not loaded\n";
+			g_sounds = nullptr;
+		}
+	}
+	return g_sounds;
+}
+
+ISceneFileCache* scenes(){
+	if ( !g_scenesTried && g_fs ) {
+		g_scenesTried = true;
+		// the cache's Init() ends the process on a scenes.image of another id or version: checked first
+		SceneImageHeader_t header{};
+		if ( FileHandle_t file = g_fs->Open( "scenes/scenes.image", "rb", "GAME" ) ) {
+			const bool read = g_fs->Read( &header, sizeof( header ), file ) == int( sizeof( header ) );
+			g_fs->Close( file );
+			if ( !read || header.nId != SCENE_IMAGE_ID || header.nVersion != SCENE_IMAGE_VERSION ) {
+				g_error += "scenes/scenes.image: not a version " + std::to_string( SCENE_IMAGE_VERSION ) + " scene image\n";
+				return nullptr;
+			}
+		}
+		g_scenes = gameSystem<ISceneFileCache>( "scenefilecache.so", SCENE_FILE_CACHE_INTERFACE_VERSION );
+	}
+	return g_scenes;
+}
+}
+
+void BmsGame_setGamePaths( const std::vector<std::string>& mounts ){
+	if ( !g_fs )
+		return;
+	g_fs->RemoveSearchPaths( "GAME" );
+	for ( const std::string& mount : mounts )
+		if ( const std::string name = searchPathName( mount ); !name.empty() )
+			g_fs->AddSearchPath( name.c_str(), "GAME" );
+}
+
+bool BmsSounds_list( std::vector<BmsSoundscript>& out ){
+	ISoundEmitterSystemBase* system = sounds();
+	if ( !system )
+		return false;
+	for ( int i = system->First(); i != system->InvalidIndex(); i = system->Next( i ) ) {
+		BmsSoundscript& script = out.emplace_back();
+		script.name = system->GetSoundName( i );
+		if ( const CSoundParametersInternal* params = system->InternalGetParametersForSound( i ) ) {
+			if ( params->NumSoundNames() > 0 ) {
+				CUtlSymbol wave = params->GetSoundNames()[0].symbol;
+				script.wave = system->GetWaveName( wave );
+			}
+			script.soundlevel = params->GetSoundLevel().start;
+		}
+	}
+	return true;
+}
+
+void BmsSounds_reload(){
+	if ( g_sounds )
+		g_sounds->Flush();
+}
+
+std::string BmsSounds_wave( const char* name, const char* actorModel ){
+	ISoundEmitterSystemBase* system = sounds();
+	CSoundParameters params;
+	if ( !system || !system->GetParametersForSound( name, params, actorModel && *actorModel ? system->GetActorGender( actorModel ) : GENDER_NONE ) )
+		return {};
+	return params.soundname;
+}
+
+bool BmsScenes_read( const char* path, std::vector<std::byte>& out ){
+	ISceneFileCache* cache = scenes();
+	const std::size_t size = cache ? cache->GetSceneBufferSize( path ) : 0;
+	if ( size == 0 )
+		return false;
+	out.resize( size );
+	return cache->GetSceneData( path, reinterpret_cast<byte*>( out.data() ), size );
+}
+
+bool BmsScenes_has( const char* path ){
+	ISceneFileCache* cache = scenes();
+	return cache && cache->GetSceneBufferSize( path ) > 0;
+}
+
+std::string BmsScenes_string( int index ){
+	ISceneFileCache* cache = scenes();
+	const char* string = cache && index >= 0 && index < 0x8000 ? cache->GetSceneString( short( index ) ) : nullptr;
+	return string ? string : "";
 }

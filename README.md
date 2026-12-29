@@ -11,7 +11,9 @@ the open-source Radiant editor for idTech, Source and GoldSrc games, which itsel
 > The brush, patch and general editing tools come from upstream.
 
 > **Branch `source-library`:** this branch does not use [sourcepp](https://github.com/craftablescience/sourcepp).
-> VPKs are read through Black Mesa's own `bin/filesystem_stdio.so`, `scenes.image` through its `liblzma.5.dylib`,
+> VPKs are read through Black Mesa's own `bin/filesystem_stdio.so`, soundscripts through its `soundemittersystem.so`
+> (as the game loads them, `$gender` filled in for the speaking actor), compiled scenes (`scenes.image`) through its
+> `scenefilecache.so`,
 > *Entity → Physics* simulates with its `vphysics.so`, and *Compiled Lighting* reads a compiled map with its `vrad_dll.so`,
 > so the editor needs a Black Mesa install to read game files. The game's libraries export only `CreateInterface`,
 > so VTF, KeyValues (VMF, VMT, gameinfo), FGD, binary DMX (`.pcf`) and MDL/VVD/VTX are read by the editor's own code,

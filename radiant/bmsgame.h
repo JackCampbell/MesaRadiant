@@ -23,9 +23,6 @@ bool BmsVpk_read( int vpk, const char* name, std::vector<std::byte>& out );
 // every file under root ("" = all), as paths relative to the VPK
 void BmsVpk_forEach( int vpk, const char* root, const std::function<void( const char* )>& visit );
 
-// a Valve "LZMA" block (scenes.image entries), with the game's liblzma.5.dylib
-bool BmsLzma_decompress( const std::byte* data, std::size_t size, std::vector<std::byte>& out );
-
 // Black Mesa's vphysics.so (IVP), the game's own physics: one world at a time. Source units: inches, degrees;
 // a 3x4 matrix is row-major (rotation columns forward, left, up, then the origin), as Source's matrix3x4_t.
 namespace bmsphys
@@ -63,3 +60,22 @@ struct BmsLightmaps
 	bool hdr = false;
 };
 bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out );
+
+// the editor's mounts (folders, *_dir.vpk), first wins: the game's "GAME" search path, which soundemittersystem.so and
+// scenefilecache.so read through. BmsGame_mountGame (plugin.cpp) sets them from the editor's file system, once
+void BmsGame_setGamePaths( const std::vector<std::string>& mounts );
+bool BmsGame_mountGame();
+
+// soundemittersystem.so: the soundscripts as the game loads them (scripts/game_sounds_manifest.txt); the first wave of
+// each as written (channel characters and all); BmsSounds_reload after a soundscript was written
+struct BmsSoundscript { std::string name, wave; float soundlevel = 75; };
+bool BmsSounds_list( std::vector<BmsSoundscript>& out );
+void BmsSounds_reload();
+// the wave the game picks for the soundscript, $gender filled in for that actor's model; "" when it has none
+std::string BmsSounds_wave( const char* name, const char* actorModel );
+
+// scenefilecache.so: a scene of scenes/scenes.image by its path ("scenes/x.vcd"), as a binary .vcd whose strings are
+// indices into the image's string pool
+bool BmsScenes_read( const char* path, std::vector<std::byte>& out );
+bool BmsScenes_has( const char* path );
+std::string BmsScenes_string( int index );

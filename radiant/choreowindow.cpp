@@ -1325,75 +1325,23 @@ Choreo parseVcd( const std::string& text ){
 	return choreo;
 }
 
-// scenes/scenes.image: the game's compiled scenes, LZMA'd binary .vcds by the CRC of their name, strings pooled
-// (Source SceneImageFile.h, CChoreoScene::RestoreFromBinaryBuffer). Read once a session
+// scenes/scenes.image: the game's compiled scenes, read by Black Mesa's scenefilecache.so; a binary .vcd's strings are
+// indices into the image's pool (CChoreoScene::RestoreFromBinaryBuffer)
 struct SceneImage
 {
-	std::vector<std::byte> data;
-	std::map<uint32_t, std::pair<uint32_t, uint32_t>> scenes;	///< offset and size by CRC
-	uint32_t strings = 0;
-	template<typename T> bool read( std::size_t at, T& value ) const {
-		if ( at + sizeof( T ) > data.size() )
-			return false;
-		std::memcpy( &value, data.data() + at, sizeof( T ) );
-		return true;
-	}
 	std::string string( int16_t index ) const {
-		uint32_t at = 0;
-		if ( index < 0 || uint32_t( index ) >= strings || !read( 20 + 4 * std::size_t( index ), at ) || at >= data.size() )
-			return {};
-		const char* begin = reinterpret_cast<const char*>( data.data() ) + at;
-		return std::string( begin, strnlen( begin, data.size() - at ) );
-	}
-	static uint32_t crc( std::string name ){ // CRC-32 of the lowercase name with backslashes, as Source's CRC32_ProcessBuffer
-		std::transform( name.begin(), name.end(), name.begin(), ::tolower );
-		std::replace( name.begin(), name.end(), '/', '\\' );
-		uint32_t c = 0xffffffff;
-		for ( const unsigned char b : name ) {
-			c ^= b;
-			for ( int k = 0; k < 8; ++k )
-				c = c & 1 ? ( c >> 1 ) ^ 0xedb88320 : c >> 1;
-		}
-		return ~c;
+		return BmsScenes_string( index );
 	}
 	static const SceneImage& get(){
-		static SceneImage image = []{
-			SceneImage image;
-			if ( ArchiveFile* file = GlobalFileSystem().openFile( "scenes/scenes.image" ) ) {
-				ScopedArchiveBuffer buffer( *file );
-				const auto* bytes = reinterpret_cast<const std::byte*>( buffer.buffer );
-				image.data.assign( bytes, bytes + buffer.length );
-				file->release();
-			}
-			int32_t version = 0, count = 0, strings = 0, entries = 0;
-			if ( image.data.size() < 20 || std::memcmp( image.data.data(), "VSIF", 4 ) != 0
-			  || !image.read( 4, version ) || !image.read( 8, count ) || !image.read( 12, strings ) || !image.read( 16, entries ) )
-				return image;
-			image.strings = uint32_t( std::max( strings, 0 ) );
-			const std::size_t stride = version >= 2 ? 16 : 12;
-			for ( int32_t i = 0; i < count; ++i ) {
-				uint32_t crc = 0, offset = 0, size = 0;
-				const std::size_t at = std::size_t( entries ) + i * stride;
-				if ( image.read( at, crc ) && image.read( at + 4, offset ) && image.read( at + 8, size ) && std::size_t( offset ) + size <= image.data.size() )
-					image.scenes[crc] = { offset, size };
-			}
-			return image;
-		}();
+		static const SceneImage image;
 		return image;
 	}
 	bool has( const std::string& path ) const {
-		return scenes.contains( crc( path ) );
+		return BmsGame_mountGame() && BmsScenes_has( path.c_str() );
 	}
 	std::vector<std::byte> scene( const std::string& path ) const {
-		const auto it = scenes.find( crc( path ) );
-		if ( it == scenes.end() )
-			return {};
-		std::span<const std::byte> bytes( data.data() + it->second.first, it->second.second );
-		if ( bytes.size() >= 4 && std::memcmp( bytes.data(), "LZMA", 4 ) == 0 ) {
-			std::vector<std::byte> plain;
-			return BmsLzma_decompress( bytes.data(), bytes.size(), plain ) ? plain : std::vector<std::byte>();
-		}
-		return { bytes.begin(), bytes.end() };
+		std::vector<std::byte> bytes;
+		return BmsGame_mountGame() && BmsScenes_read( path.c_str(), bytes ) ? bytes : std::vector<std::byte>();
 	}
 };
 
@@ -1501,8 +1449,6 @@ Choreo loadScene( const std::string& name ){
 QStringList imageOnlyScenes( const QStringList& vcds ){
 	QStringList names;
 	const SceneImage& image = SceneImage::get();
-	if ( image.scenes.empty() )
-		return names;
 	struct Values : Entity::Visitor
 	{
 		std::function<void( const char* )> m_visit;
@@ -1862,7 +1808,17 @@ struct ScenePlayer
 		if ( string_equal_suffix_nocase( sound.c_str(), ".wav" ) || string_equal_suffix_nocase( sound.c_str(), ".mp3" ) )
 			return "sound/" + sound;
 		const auto wave = soundscripts.find( sound );
-		return wave != soundscripts.end() && !wave->second.empty() ? "sound/" + wave->second : std::string();
+		if ( wave == soundscripts.end() || wave->second.empty() )
+			return {};
+		if ( wave->second.find( "$gender" ) != std::string::npos ) // the game fills it in from the speaking actor's model
+			for ( const Actor& actor : actors )
+				if ( actor.entity != nullptr && string_equal_nocase( actor.name.c_str(), event.actor.c_str() ) ) {
+					std::string picked = BmsSounds_wave( sound.c_str(), actor.entity->getKeyValue( "model" ) );
+					picked.erase( 0, picked.find_first_not_of( "^)(*#@<>!?}$" ) );
+					std::replace( picked.begin(), picked.end(), '\\', '/' );
+					return picked.empty() ? std::string() : "sound/" + picked;
+				}
+		return "sound/" + wave->second;
 	}
 	// the actor's face controllers at time t as Source's C_BaseFlex: expressions and flex animation tracks blended in by
 	// their intensity, a combo track's balance between its right_ and left_ controller, then the lines' phonemes added,
