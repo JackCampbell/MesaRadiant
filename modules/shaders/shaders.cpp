@@ -77,7 +77,7 @@
 #include "imagelib.h"
 
 #include <kvpp/kvpp.h>
-#include <vtfpp/vtfpp.h>
+#include "vtflib.h"
 #include "math/pi.h"
 #include <chrono>
 
@@ -1803,19 +1803,17 @@ static Image* loadVtfFrame( void* environment, const char* name ){
 	ArchiveFile* file = GlobalFileSystem().openFile( StringStream<128>( name, ".vtf" ) );
 	if ( file == nullptr )
 		return nullptr;
-	std::optional<vtfpp::VTF> vtf;
+	vtf::Texture vtf;
+	std::vector<uint8_t> data;
 	{
 		ScopedArchiveBuffer buffer( *file );
-		vtf.emplace( std::span<const std::byte>( reinterpret_cast<const std::byte*>( buffer.buffer ), buffer.length ) );
+		if ( !vtf.parse( buffer.buffer, buffer.length ) || !vtf.rgba( data, int( reinterpret_cast<std::uintptr_t>( environment ) ) ) )
+			data.clear();
 	}
 	file->release();
-	const auto frame = static_cast<uint16_t>( reinterpret_cast<std::uintptr_t>( environment ) );
-	if ( !vtf->hasImageData() || frame >= vtf->getFrameCount() )
+	if ( data.empty() )
 		return nullptr;
-	const auto data = vtf->getImageDataAsRGBA8888( 0, frame );
-	if ( data.size() != std::size_t( vtf->getWidth() ) * vtf->getHeight() * 4 )
-		return nullptr;
-	auto* image = new RGBAImage( vtf->getWidth(), vtf->getHeight() );
+	auto* image = new RGBAImage( vtf.width, vtf.height );
 	std::memcpy( image->getRGBAPixels(), data.data(), data.size() );
 	return image;
 }
@@ -1914,7 +1912,8 @@ qtexture_t* CShader::getFrame( float time ) const {
 		if ( ArchiveFile* file = GlobalFileSystem().openFile( StringStream<128>( m_template.m_textureName.c_str(), ".vtf" ) ) ) {
 			{
 				ScopedArchiveBuffer buffer( *file );
-				count = vtfpp::VTF( std::span<const std::byte>( reinterpret_cast<const std::byte*>( buffer.buffer ), buffer.length ), true ).getFrameCount();
+				if ( vtf::Texture vtf; vtf.parse( buffer.buffer, buffer.length ) )
+					count = uint16_t( vtf.frames );
 			}
 			file->release();
 		}

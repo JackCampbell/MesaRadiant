@@ -26,7 +26,7 @@
 #include "etclib.h"
 #include "qimagelib.h"
 #include "vfs.h"
-#include <vtfpp/vtfpp.h>
+#include "vtflib.h"
 
 int fgetLittleShort( FILE *f ){
 	byte b1, b2;
@@ -1401,42 +1401,15 @@ static bool KTX_DecodeETC1( const byte* in, size_t inSize, unsigned int width, u
 }
 
 static bool KTX_DecodeDXT1( const byte* in, size_t inSize, unsigned int width, unsigned int height, byte* out, bool oneBitAlpha ){
-	const std::byte* data = reinterpret_cast<const std::byte*>(in);
-
-	vtfpp::ImageFormat format = vtfpp::ImageFormat::DXT1;
-	if (oneBitAlpha) {
-		format = vtfpp::ImageFormat::DXT1_ONE_BIT_ALPHA;
-	}
-
-	auto convertedData = vtfpp::ImageConversion::convertImageDataToFormat({data, data + inSize}, format, vtfpp::ImageFormat::RGBA8888, width, height);
-	if (convertedData.empty()) {
-		return false;
-	}
-
-	memcpy(out, convertedData.data(), width * height * 4);
-	return true;
+	return inSize >= vtf::imageBytes( vtf::DXT1, width, height ) && vtf::toRGBA( oneBitAlpha ? vtf::DXT1_ONEBITALPHA : vtf::DXT1, in, width, height, out );
 }
 
 static bool KTX_DecodeDXT3( const byte* in, size_t inSize, unsigned int width, unsigned int height, byte* out ){
-	const std::byte* data = reinterpret_cast<const std::byte*>(in);
-	auto convertedData = vtfpp::ImageConversion::convertImageDataToFormat({data, data + inSize}, vtfpp::ImageFormat::DXT3, vtfpp::ImageFormat::RGBA8888, width, height);
-	if (convertedData.empty()) {
-		return false;
-	}
-
-	memcpy(out, convertedData.data(), width * height * 4);
-	return true;
+	return inSize >= vtf::imageBytes( vtf::DXT3, width, height ) && vtf::toRGBA( vtf::DXT3, in, width, height, out );
 }
 
 static bool KTX_DecodeDXT5( const byte* in, size_t inSize, unsigned int width, unsigned int height, byte* out ){
-	const std::byte* data = reinterpret_cast<const std::byte*>(in);
-	auto convertedData = vtfpp::ImageConversion::convertImageDataToFormat({data, data + inSize}, vtfpp::ImageFormat::DXT5, vtfpp::ImageFormat::RGBA8888, width, height);
-	if (convertedData.empty()) {
-		return false;
-	}
-
-	memcpy(out, convertedData.data(), width * height * 4);
-	return true;
+	return inSize >= vtf::imageBytes( vtf::DXT5, width, height ) && vtf::toRGBA( vtf::DXT5, in, width, height, out );
 }
 
 #define KTX_HEADER_UINT32( buf ) ( bigEndian ? KTX_UINT32_BE( buf ) : KTX_UINT32_LE( buf ) )

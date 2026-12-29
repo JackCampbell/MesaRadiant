@@ -245,25 +245,6 @@ typedef SingletonModule<ImageVtfAPI, ImageDependencies> ImageVtfModule;
 
 ImageVtfModule g_ImageVtfModule;
 
-class ImageTthAPI
-{
-	_QERPlugImageTable m_imagetth;
-public:
-	typedef _QERPlugImageTable Type;
-	STRING_CONSTANT( Name, "tth" );
-
-	ImageTthAPI(){
-		m_imagetth.loadImage = LoadTth;
-	}
-	_QERPlugImageTable* getTable(){
-		return &m_imagetth;
-	}
-};
-
-typedef SingletonModule<ImageTthAPI, ImageDependencies> ImageTthModule;
-
-ImageTthModule g_ImageTthModule;
-
 
 class ImagePvrAPI
 {
@@ -414,7 +395,6 @@ extern "C" void RADIANT_DLLEXPORT Radiant_RegisterModules( ModuleServer& server 
 	g_ImageBMPModule.selfRegister();
 	g_ImagePCXModule.selfRegister();
 	g_ImageVtfModule.selfRegister();
-	g_ImageTthModule.selfRegister();
 	g_ImagePvrModule.selfRegister();
 	g_ImageDDSModule.selfRegister();
 	g_ImageKTXModule.selfRegister();

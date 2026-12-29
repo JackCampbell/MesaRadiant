@@ -30,7 +30,7 @@
 #include "ddslib.h"
 #include "imagelib.h"
 
-#include <vtfpp/vtfpp.h>
+#include "vtflib.h"
 
 Image* LoadDDSBuff( const byte* buffer, size_t length ){
 	int width, height;
@@ -40,22 +40,22 @@ Image* LoadDDSBuff( const byte* buffer, size_t length ){
 		return nullptr;
 	}
 
-	vtfpp::ImageFormat format;
+	vtf::Format format;
 
 	switch (pixelFormat) {
 		case DDS_PF_ARGB8888:
-			format = vtfpp::ImageFormat::ABGR8888;
+			format = vtf::ABGR8888;
 			break;
 		case DDS_PF_DXT1:
-			format = vtfpp::ImageFormat::DXT1;
+			format = vtf::DXT1;
 			break;
 		case DDS_PF_DXT2:
 		case DDS_PF_DXT3:
-			format = vtfpp::ImageFormat::DXT3;
+			format = vtf::DXT3;
 			break;
 		case DDS_PF_DXT4:
 		case DDS_PF_DXT5:
-			format = vtfpp::ImageFormat::DXT5;
+			format = vtf::DXT5;
 			break;
 		case DDS_PF_UNKNOWN:
 			globalErrorStream() << __func__ << ": unknown pixel format" << '\n';
@@ -64,11 +64,11 @@ Image* LoadDDSBuff( const byte* buffer, size_t length ){
 
 	auto *image = new RGBAImage( width, height );
 
-	const std::byte* data = reinterpret_cast<const std::byte*>(dds->data);
-	size_t dataLength = length - offsetof(ddsBuffer_t, data);
-
-	auto convertedData = vtfpp::ImageConversion::convertImageDataToFormat({data, data + dataLength}, format, vtfpp::ImageFormat::RGBA8888, width, height);
-	memcpy(image->getRGBAPixels(), convertedData.data(), width * height * 4);
+	if ( length - offsetof( ddsBuffer_t, data ) < vtf::imageBytes( format, width, height )
+	  || !vtf::toRGBA( format, reinterpret_cast<const uint8_t*>( dds->data ), width, height, image->getRGBAPixels() ) ) {
+		image->release();
+		return nullptr;
+	}
 
 	return image;
 }

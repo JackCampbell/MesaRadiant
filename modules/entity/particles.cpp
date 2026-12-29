@@ -10,7 +10,7 @@
 #include "string/string.h"
 #include "math/pi.h"
 #include <kvpp/DMX.h>
-#include <vtfpp/VTF.h>
+#include "vtflib.h"
 #include "materialsurface.h"
 #include "qerplugin.h"
 #include "os/path.h"
@@ -414,15 +414,16 @@ const Sheet& sheetOf( const std::string& material ){
 	const auto vtfData = readFile( StringStream<128>( "materials/", texture.c_str(), ".vtf" ) );
 	if ( vtfData.empty() )
 		return found->second;
-	const vtfpp::VTF vtf( vtfData ); // once per material: cached above
-	if ( const auto* resource = vtf.getResource( vtfpp::Resource::TYPE_PARTICLE_SHEET_DATA ) ) {
-		const vtfpp::SHT sht = resource->getDataAsParticleSheet(); // kept: a range-for over the temporary's sequences dangles
-		for ( const auto& sequence : sht.getSequences() ) {
+	vtf::Texture vtf; // once per material: cached above
+	std::size_t sheetBytes = 0;
+	const uint8_t* sheet = vtf.parse( vtfData.data(), vtfData.size() ) ? vtf.resource( vtf::RESOURCE_SHEET, sheetBytes ) : nullptr;
+	if ( sheet != nullptr ) {
+		for ( const auto& sequence : vtf::parseSheet( sheet, sheetBytes ) ) {
 			auto& seq = found->second.emplace_back();
 			seq.loop = sequence.loop;
 			float total = 0;
 			for ( const auto& frame : sequence.frames ) {
-				seq.frames.emplace_back( frame.bounds[0].x1, frame.bounds[0].y1, frame.bounds[0].x2, frame.bounds[0].y2 );
+				seq.frames.emplace_back( frame.left, frame.top, frame.right, frame.bottom );
 				seq.ends.push_back( total += std::max( frame.duration, 0.f ) );
 			}
 			seq.span = total > 0 ? total : float( seq.frames.size() );

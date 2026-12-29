@@ -79,7 +79,8 @@
 #include <cstring>
 #include <functional>
 #include <span>
-#include <sourcepp/compression/LZMA.h>
+#include "bmsgame.h"
+#include "vtflib.h"
 #include "imagelib.h"
 #include "kvtext.h"
 
@@ -1389,8 +1390,8 @@ struct SceneImage
 			return {};
 		std::span<const std::byte> bytes( data.data() + it->second.first, it->second.second );
 		if ( bytes.size() >= 4 && std::memcmp( bytes.data(), "LZMA", 4 ) == 0 ) {
-			auto plain = sourcepp::compression::decompressValveLZMA( bytes );
-			return plain ? std::move( *plain ) : std::vector<std::byte>();
+			std::vector<std::byte> plain;
+			return BmsLzma_decompress( bytes.data(), bytes.size(), plain ) ? plain : std::vector<std::byte>();
 		}
 		return { bytes.begin(), bytes.end() };
 	}
@@ -3492,7 +3493,6 @@ bool ResponseContext_dialog( const char* current, std::string& result ){
 // just converted), and images (tga, png, jpg, psd...) converted to .vtf into the game's materials folder; Save writes
 // the .vmt there (bms/materials/<name>.vmt, over any packed copy)
 // ponytail: the preview shows $basetexture only, not the shader's other maps or how it lights
-#include <vtfpp/vtfpp.h>
 #include <QComboBox>
 #include <QPlainTextEdit>
 #include <QFileDialog>
@@ -3545,38 +3545,29 @@ QPixmap checkerPixmap( const QImage& image ){ // over a checkerboard, so alpha s
 	return pixmap;
 }
 QPixmap vtfPixmap( const std::vector<std::byte>& bytes, QString& info ){
-	const vtfpp::VTF vtf( std::span<const std::byte>( bytes.data(), bytes.size() ) );
-	if ( !vtf ) {
+	vtf::Texture vtf;
+	std::vector<uint8_t> rgba;
+	if ( !vtf.parse( bytes.data(), bytes.size() ) || !vtf.rgba( rgba ) ) {
 		info = "no texture";
 		return {};
 	}
-	const auto rgba = vtf.getImageDataAsRGBA8888();
-	const QImage image( reinterpret_cast<const uchar*>( rgba.data() ), vtf.getWidth(), vtf.getHeight(), QImage::Format_RGBA8888 );
-	const auto f = vtf.getFormat();
-	using F = vtfpp::ImageFormat;
-	const QString formatName = f == F::DXT1 ? "DXT1" : f == F::DXT1_ONE_BIT_ALPHA ? "DXT1a" : f == F::DXT3 ? "DXT3" : f == F::DXT5 ? "DXT5"
-	                         : f == F::RGBA8888 ? "RGBA8888" : f == F::BGRA8888 ? "BGRA8888" : f == F::BGR888 ? "BGR888" : f == F::RGB888 ? "RGB888"
-	                         : f == F::I8 ? "I8" : f == F::IA88 ? "IA88" : QString( "format %1" ).arg( int( f ) );
-	info = QString( "%1 x %2, %3" ).arg( vtf.getWidth() ).arg( vtf.getHeight() ).arg( formatName );
+	const QImage image( rgba.data(), vtf.width, vtf.height, QImage::Format_RGBA8888 );
+	const auto f = vtf.format;
+	const QString formatName = f == vtf::DXT1 ? "DXT1" : f == vtf::DXT1_ONEBITALPHA ? "DXT1a" : f == vtf::DXT3 ? "DXT3" : f == vtf::DXT5 ? "DXT5"
+	                         : f == vtf::RGBA8888 ? "RGBA8888" : f == vtf::BGRA8888 ? "BGRA8888" : f == vtf::BGR888 ? "BGR888" : f == vtf::RGB888 ? "RGB888"
+	                         : f == vtf::I8 ? "I8" : f == vtf::IA88 ? "IA88" : QString( "format %1" ).arg( int( f ) );
+	info = QString( "%1 x %2, %3" ).arg( vtf.width ).arg( vtf.height ).arg( formatName );
 	return checkerPixmap( image );
 }
-// an image file (tga, png, jpg, psd, hdr...) as sourcepp reads it
+// an image file as Qt reads it (tga, png, jpg, bmp, gif, tiff, webp); psd and hdr only vtex reads
 QPixmap imagePixmap( const QString& path, QString& info ){
-	QFile file( path );
-	if ( !file.open( QIODevice::ReadOnly ) )
-		return {};
-	const QByteArray data = file.readAll();
-	vtfpp::ImageFormat format;
-	int width = 0, height = 0, frames = 0;
-	auto pixels = vtfpp::ImageConversion::convertFileToImageData( std::span( reinterpret_cast<const std::byte*>( data.constData() ), std::size_t( data.size() ) ), format, width, height, frames );
-	if ( pixels.empty() ) {
-		info = "not an image sourcepp reads";
+	const QImage image( path );
+	if ( image.isNull() ) {
+		info = "no preview (vtex reads it)";
 		return {};
 	}
-	if ( format != vtfpp::ImageFormat::RGBA8888 )
-		pixels = vtfpp::ImageConversion::convertImageDataToFormat( pixels, format, vtfpp::ImageFormat::RGBA8888, width, height );
-	info = QString( "%1 x %2" ).arg( width ).arg( height );
-	return checkerPixmap( QImage( reinterpret_cast<const uchar*>( pixels.data() ), width, height, QImage::Format_RGBA8888 ) );
+	info = QString( "%1 x %2" ).arg( image.width() ).arg( image.height() );
+	return checkerPixmap( image );
 }
 }
 
@@ -3673,17 +3664,16 @@ void MaterialEditor_dialog( const char* material, const char* newText ){
 	rightBox->addWidget( info );
 	auto *importRow = new QHBoxLayout;
 	auto *format = new QComboBox;
-	// ponytail: sourcepp is built without Compressonator (cmake/radiant_dependencies.cmake), so it writes DXT as zeros (black):
-	// uncompressed formats only, 4x the size of DXT1; turn Compressonator on to offer DXT again
+	// ponytail: the editor's own VTF writer (libs/vtflib.h) has no DXT compressor: uncompressed only, 4x the size of DXT1; vtex compresses
 	format->addItems( { "BGRA8888 (with alpha)", "BGR888 (no alpha)" } );
 	auto *normal = new QCheckBox( "Normal map" );
 	auto *import = new QPushButton( "Add Images..." );
-	// the game's own converter when it has one (bin/vtex), else sourcepp's
+	// the game's own converter when it has one (bin/vtex), else the editor's writer
 	const std::string vtex = VtexPath_get();
 	if ( std::filesystem::exists( vtex ) ) {
 		import->setText( "Add Images (vtex)..." );
 		format->setEnabled( false );
-		format->setToolTip( "vtex picks the format (bin/vtex); this choice is for sourcepp, used when vtex fails" );
+		format->setToolTip( "vtex picks the format (bin/vtex); this choice is for the editor's writer, used when vtex fails" );
 	}
 	importRow->addWidget( format, 1 );
 	importRow->addWidget( normal );
@@ -3737,7 +3727,7 @@ void MaterialEditor_dialog( const char* material, const char* newText ){
 		edit->setPlainText( t );
 	};
 	// a source image (in srcDir) compiled by vtex (with <stem>.txt beside it: its settings, "normal 1" for a normal map) into
-	// outDir/<stem>.vtf; without vtex, or when it fails, sourcepp converts it. Returns the texture's name, empty on failure
+	// outDir/<stem>.vtf; without vtex, or when it fails, the editor writes it (any image Qt reads). Returns the texture's name, empty on failure
 	const auto compile = [&]( const QString& source ) -> QString {
 		const QString stem = QFileInfo( source ).completeBaseName();
 		const QString texture = QString::fromStdString( name ) + "/" + stem;
@@ -3765,12 +3755,11 @@ void MaterialEditor_dialog( const char* material, const char* newText ){
 			globalOutputStream() << "Material Editor: vtex " << ( converted ? "compiled " : "failed on " ) << source.toLocal8Bit().constData() << '\n';
 		}
 		if ( !converted ) {
-			vtfpp::VTF::CreationOptions options;
-			const vtfpp::ImageFormat formats[] = { vtfpp::ImageFormat::BGRA8888, vtfpp::ImageFormat::BGR888 };
-			options.outputFormat = formats[format->currentIndex()];
-			if ( normal->isChecked() )
-				options.flags |= vtfpp::VTF::FLAG_V0_NORMAL;
-			if ( !vtfpp::VTF::create( source.toStdString(), vtfFile, options ) ) {
+			const QImage image = QImage( source ).convertToFormat( QImage::Format_RGBA8888 );
+			const auto bytes = image.isNull() ? std::vector<uint8_t>()
+			                 : vtf::write( image.constBits(), image.width(), image.height(), format->currentIndex() == 0, normal->isChecked() ? vtf::FLAG_NORMAL : 0 );
+			QFile out( QString::fromStdString( vtfFile.string() ) );
+			if ( bytes.empty() || !out.open( QIODevice::WriteOnly ) || out.write( reinterpret_cast<const char*>( bytes.data() ), qint64( bytes.size() ) ) != qint64( bytes.size() ) ) {
 				QMessageBox::warning( &dialog, "Material Editor", "Could not convert " + source );
 				return {};
 			}

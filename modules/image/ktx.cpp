@@ -27,7 +27,7 @@
 #include "etclib.h"
 #include "ifilesystem.h"
 #include "imagelib.h"
-#include <vtfpp/vtfpp.h>
+#include "vtflib.h"
 
 const int KTX_TYPE_UNSIGNED_BYTE			= 0x1401;
 const int KTX_TYPE_UNSIGNED_SHORT_4_4_4_4	= 0x8033;
@@ -266,38 +266,18 @@ static void KTX_DecodeETC1( PointerInputStream& istream, Image& image ){
 }
 
 static void KTX_DecodeDXT1( PointerInputStream& istream, Image& image, bool one_bit_alpha ){
-	unsigned int width = image.getWidth(), height = image.getHeight();
-	byte* pixbuf = image.getRGBAPixels();
-	const std::byte* data = reinterpret_cast<const std::byte*>(istream.get());
-	size_t length = istream.remaining();
-
-	vtfpp::ImageFormat format = vtfpp::ImageFormat::DXT1;
-	if (one_bit_alpha) {
-		format = vtfpp::ImageFormat::DXT1_ONE_BIT_ALPHA;
-	}
-
-	auto convertedData = vtfpp::ImageConversion::convertImageDataToFormat({data, data + length}, format, vtfpp::ImageFormat::RGBA8888, width, height);
-	memcpy(pixbuf, convertedData.data(), width * height * 4);
+	if ( istream.remaining() >= vtf::imageBytes( vtf::DXT1, image.getWidth(), image.getHeight() ) )
+		vtf::toRGBA( one_bit_alpha ? vtf::DXT1_ONEBITALPHA : vtf::DXT1, reinterpret_cast<const uint8_t*>( istream.get() ), image.getWidth(), image.getHeight(), image.getRGBAPixels() );
 }
 
 static void KTX_DecodeDXT3( PointerInputStream& istream, Image& image ){
-	unsigned int width = image.getWidth(), height = image.getHeight();
-	byte* pixbuf = image.getRGBAPixels();
-	const std::byte* data = reinterpret_cast<const std::byte*>(istream.get());
-	size_t length = istream.remaining();
-
-	auto convertedData = vtfpp::ImageConversion::convertImageDataToFormat({data, data + length}, vtfpp::ImageFormat::DXT3, vtfpp::ImageFormat::RGBA8888, width, height);
-	memcpy(pixbuf, convertedData.data(), width * height * 4);
+	if ( istream.remaining() >= vtf::imageBytes( vtf::DXT3, image.getWidth(), image.getHeight() ) )
+		vtf::toRGBA( vtf::DXT3, reinterpret_cast<const uint8_t*>( istream.get() ), image.getWidth(), image.getHeight(), image.getRGBAPixels() );
 }
 
 static void KTX_DecodeDXT5( PointerInputStream& istream, Image& image ){
-	unsigned int width = image.getWidth(), height = image.getHeight();
-	byte* pixbuf = image.getRGBAPixels();
-	const std::byte* data = reinterpret_cast<const std::byte*>(istream.get());
-	size_t length = istream.remaining();
-
-	auto convertedData = vtfpp::ImageConversion::convertImageDataToFormat({data, data + length}, vtfpp::ImageFormat::DXT5, vtfpp::ImageFormat::RGBA8888, width, height);
-	memcpy(pixbuf, convertedData.data(), width * height * 4);
+	if ( istream.remaining() >= vtf::imageBytes( vtf::DXT5, image.getWidth(), image.getHeight() ) )
+		vtf::toRGBA( vtf::DXT5, reinterpret_cast<const uint8_t*>( istream.get() ), image.getWidth(), image.getHeight(), image.getRGBAPixels() );
 }
 
 Image* LoadKTXBuff( PointerInputStream& istream ){
