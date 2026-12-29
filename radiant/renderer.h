@@ -27,6 +27,8 @@
 #include "cullable.h"
 #include "scenelib.h"
 #include "math/frustum.h"
+#include "ientity.h"
+#include "eclasslib.h"
 #include <vector>
 
 inline Cullable* Instance_getCullable( scene::Instance& instance ){
@@ -151,6 +153,10 @@ public:
 				//if( !( GlobalSelectionSystem().Mode() == SelectionSystem::eComponent && node_is_group( path.top() ) ) )
 				if( !( GlobalSelectionSystem().Mode() == SelectionSystem::eComponent && Node_isEntity( path.top() ) ) )
 					m_renderer.Highlight( Renderer::ePrimitive );
+				if ( const Entity* entity = Node_getEntity( path.top() ) ) // point entities with a model may be outlined
+					if ( entity->getEntityClass().fixedsize && ( entity->getEntityClass().miscmodel_is
+					     || !entity->getEntityClass().m_modelpath.empty() || !string_empty( entity->getKeyValue( "model" ) ) ) )
+						m_renderer.Highlight( Renderer::eOutline );
 			}
 
 			if ( renderable ) {

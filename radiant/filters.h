@@ -22,3 +22,6 @@
 #pragma once
 
 void Filters_constructMenu( class QMenu* menu );
+// user filters of the Filters dialog: material (without "materials/") or entity classname, wildcard patterns
+bool CustomFilters_matchMaterial( const char* shader );
+bool CustomFilters_matchClass( const char* classname );

@@ -286,6 +286,31 @@ public:
 	}
 };
 
+/// camera-facing quad filling the aabb, for FGD iconsprite()
+class RenderableSpriteAABB : public OpenGLRenderable
+{
+	const AABB& m_aabb;
+public:
+	RenderableSpriteAABB( const AABB& aabb ) : m_aabb( aabb ){
+	}
+	void render( RenderStateFlags state ) const override {
+		float mv[16];
+		gl().glGetFloatv( GL_MODELVIEW_MATRIX, mv );
+		const float r = std::max( { m_aabb.extents[0], m_aabb.extents[1], m_aabb.extents[2] } );
+		const Vector3 right = vector3_normalised( Vector3( mv[0], mv[4], mv[8] ) ) * r;
+		const Vector3 up = vector3_normalised( Vector3( mv[1], mv[5], mv[9] ) ) * r;
+		const Vector3& o = m_aabb.origin;
+		gl().glBegin( GL_QUADS );
+		gl().glNormal3fv( vector3_to_array( vector3_normalised( vector3_cross( right, up ) ) ) );
+		// clockwise towards the viewer: radiant's front face is GL_CW
+		gl().glTexCoord2f( 0, 0 ); gl().glVertex3fv( vector3_to_array( o - right + up ) );
+		gl().glTexCoord2f( 1, 0 ); gl().glVertex3fv( vector3_to_array( o + right + up ) );
+		gl().glTexCoord2f( 1, 1 ); gl().glVertex3fv( vector3_to_array( o + right - up ) );
+		gl().glTexCoord2f( 0, 1 ); gl().glVertex3fv( vector3_to_array( o - right - up ) );
+		gl().glEnd();
+	}
+};
+
 class RenderableWireframeAABB : public OpenGLRenderable
 {
 	const AABB& m_aabb;
@@ -415,6 +440,17 @@ private:
 
 	typedef std::list<EntityOutput> Outputs;
 	Outputs m_outputs;
+	// the outputs as key/value, what Undo keeps of them
+	typedef std::vector<std::pair<std::string, std::string>> OutputState;
+	OutputState m_outputState;
+	void importOutputs( const OutputState& state ){
+		m_outputs.clear();
+		for ( const auto& [ key, value ] : state )
+			m_outputs.push_back( EntityOutput( *this, key.c_str(), value.c_str() ) );
+		m_entityOutputChanged();
+	}
+	typedef MemberCaller<EntityKeyValues, void(const OutputState&), &EntityKeyValues::importOutputs> OutputImportCaller;
+	ObservedUndoableObject<OutputState> m_outputUndo{ m_outputState, OutputImportCaller( *this ) };
 
 	typedef UnsortedSet<Observer*, true> Observers;
 	Observers m_observers;
@@ -529,9 +565,8 @@ public:
 		{
 			insert( key.c_str(), value->c_str() );
 		}
-		for ( const auto& output : other.m_outputs ) {
-			m_outputs.push_back( output);
-		}
+		for ( const auto& output : other.m_outputs ) // this entity's own: an output keeps the entity it belongs to
+			m_outputs.push_back( EntityOutput( *this, output.key().c_str(), output.value().c_str() ) );
 	}
 	~EntityKeyValues(){
 		for ( Observers::iterator i = m_observers.begin(); i != m_observers.end(); )
@@ -608,6 +643,7 @@ public:
 		m_instanced = true;
 		forEachKeyValue_instanceAttach( map );
 		m_undo.instanceAttach( map );
+		m_outputUndo.instanceAttach( map );
 	}
 	void instanceDetach( MapFile* map ){
 		if ( m_counter != 0 ) {
@@ -615,6 +651,7 @@ public:
 		}
 
 		m_undo.instanceDetach( map );
+		m_outputUndo.instanceDetach( map );
 		forEachKeyValue_instanceDetach( map );
 		m_instanced = false;
 	}
@@ -634,6 +671,7 @@ public:
 	}
 	void setKeyValue( const char* key, const char* value ) override {
 		if ( m_eclass->hasOutput( key ) ) {
+			saveOutputs();
 			erase( key );
 			if ( string_empty( value ) ) {
 				for (auto it = m_outputs.begin(); it != m_outputs.end(); ) {
@@ -677,16 +715,21 @@ public:
 	}
 
 	EntityOutput* addOutput( const char* name, const char* target, const char* input, const char* data = "", float delay = 0, int numUses = -1 ) override {
+		saveOutputs();
 		m_outputs.push_back( EntityOutput( *this, name, target, input, data, delay, numUses ) );
+		m_entityOutputChanged();
 		return &m_outputs.back();
 	}
 
 	EntityOutput* addOutput( const char* key, const char* value ) override {
+		saveOutputs();
 		m_outputs.push_back( EntityOutput( *this, key, value ) );
+		m_entityOutputChanged();
 		return &m_outputs.back();
 	}
 
 	void removeOutput( EntityOutput* output ) {
+		saveOutputs();
 		for (auto it = m_outputs.begin(); it != m_outputs.end(); ) {
 			if ( output == &(*it) ) {
 				it = m_outputs.erase( it );
@@ -694,6 +737,14 @@ public:
 				++it;
 			}
 		}
+		m_entityOutputChanged();
+	}
+
+	void saveOutputs() override {
+		m_outputState.clear();
+		for ( const auto& output : m_outputs )
+			m_outputState.emplace_back( output.key(), output.value() );
+		m_outputUndo.save();
 	}
 
 	void forEachOutput( OutputVisitor& visitor ) override {

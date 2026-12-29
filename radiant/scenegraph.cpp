@@ -180,13 +180,17 @@ private:
 			const std::size_t startSize = ( *i ).first.get().size();
 			do
 			{
+				// a path shorter than the start's is outside the subgraph: without the size check the unsigned
+				// subtraction wraps and that path, someone else's, was walked as a child (wrong bounds, re-entered bounds)
 				if ( i != m_instances.end()
+				     && ( *i ).first.get().size() >= startSize
 				     && stack.size() < ( ( *i ).first.get().size() - startSize + 1 ) ) {
 					stack.push( i );
 					++i;
 					if ( !pre( walker, stack.top() ) ) {
 						// skip subgraph
 						while ( i != m_instances.end()
+						        && ( *i ).first.get().size() >= startSize
 						        && stack.size() < ( ( *i ).first.get().size() - startSize + 1 ) )
 						{
 							++i;

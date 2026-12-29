@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="458" viewBox="0 0 1000 458">
+  <defs>
+    <linearGradient id="void" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0a0a0a"/><stop offset="1" stop-color="#141414"/>
+    </linearGradient>
+    <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a2410"/><stop offset="0.55" stop-color="#6e4218"/><stop offset="1" stop-color="#2a1a0c"/>
+    </linearGradient>
+    <radialGradient id="room" cx="0.5" cy="0.42" r="0.6">
+      <stop offset="0" stop-color="#ff9a3c" stop-opacity="0.55"/><stop offset="0.5" stop-color="#e37226" stop-opacity="0.18"/><stop offset="1" stop-color="#e37226" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.16" stop-color="#fff4d6"/>
+      <stop offset="0.38" stop-color="#ffc163" stop-opacity="0.9"/><stop offset="0.7" stop-color="#e37226" stop-opacity="0.35"/><stop offset="1" stop-color="#e37226" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffb347" stop-opacity="0"/><stop offset="0.5" stop-color="#fff1cf" stop-opacity="0.95"/><stop offset="1" stop-color="#ffb347" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="flare" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffd08a" stop-opacity="0"/><stop offset="0.5" stop-color="#fff3dc" stop-opacity="0.8"/><stop offset="1" stop-color="#ffd08a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0a0a0a" stop-opacity="0.96"/><stop offset="0.36" stop-color="#0a0a0a" stop-opacity="0.9"/><stop offset="0.56" stop-color="#0a0a0a" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="panels" width="70" height="58" patternUnits="userSpaceOnUse">
+      <rect x="3" y="3" width="64" height="52" fill="#000" fill-opacity="0.12" stroke="#1d1208" stroke-width="3"/>
+      <rect x="10" y="10" width="50" height="38" fill="none" stroke="#a0662a" stroke-opacity="0.25" stroke-width="1.5"/>
+    </pattern>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <path d="M20 0 L0 0 L0 20" fill="none" stroke="#3a6ba8" stroke-opacity="0.22" stroke-width="1"/>
+    </pattern>
+    <pattern id="grid5" width="100" height="100" patternUnits="userSpaceOnUse">
+      <path d="M100 0 L0 0 L0 100" fill="none" stroke="#3a6ba8" stroke-opacity="0.4" stroke-width="1.2"/>
+    </pattern>
+    <pattern id="grate" width="12" height="12" patternUnits="userSpaceOnUse">
+      <rect width="12" height="12" fill="#17110b"/><path d="M0 0 L12 0 M0 0 L0 12" stroke="#4a3218" stroke-width="2"/>
+    </pattern>
+    <filter id="blur8"><feGaussianBlur stdDeviation="8"/></filter>
+    <filter id="blur3"><feGaussianBlur stdDeviation="3"/></filter>
+  </defs>
+
+  <rect width="1000" height="458" fill="url(#void)"/>
+
+  <!-- chamber: curved orange wall panels behind the emitter -->
+  <g transform="translate(360 0)">
+    <path d="M0 0 H640 V340 Q320 300 0 340 Z" fill="url(#wall)"/>
+    <path d="M0 0 H640 V340 Q320 300 0 340 Z" fill="url(#panels)"/>
+    <!-- side catwalk -->
+    <path d="M500 196 H640 M500 196 V214 M640 214 H500" stroke="#1a1209" stroke-width="5" fill="none"/>
+    <path d="M510 196 V170 M540 196 V170 M570 196 V170 M600 196 V170 M630 196 V170 M505 170 H640" stroke="#24180c" stroke-width="3" fill="none"/>
+    <!-- floor: curved grated ring -->
+    <path d="M0 340 Q320 300 640 340 V458 H0 Z" fill="url(#grate)"/>
+    <ellipse cx="320" cy="372" rx="210" ry="34" fill="none" stroke="#e3b12c" stroke-opacity="0.55" stroke-width="3"/>
+    <ellipse cx="320" cy="372" rx="150" ry="24" fill="none" stroke="#e37226" stroke-opacity="0.5" stroke-width="2"/>
+    <rect width="640" height="458" fill="url(#room)"/>
+  </g>
+
+  <!-- emitter from the ceiling -->
+  <g transform="translate(680 0)">
+    <path d="M-70 0 H70 L58 70 Q0 92 -58 70 Z" fill="#221a12" stroke="#0e0a06" stroke-width="3"/>
+    <path d="M-52 18 H52 M-48 36 H48 M-44 54 H44" stroke="#3b2c1c" stroke-width="3"/>
+    <rect x="-12" y="4" width="24" height="70" fill="#5a1a14"/>
+    <ellipse cx="0" cy="92" rx="88" ry="16" fill="none" stroke="#ffb347" stroke-width="5" opacity="0.9"/>
+    <ellipse cx="0" cy="92" rx="88" ry="16" fill="none" stroke="#ffcf87" stroke-width="12" opacity="0.35" filter="url(#blur3)"/>
+    <path d="M-62 92 L-84 126 M62 92 L84 126" stroke="#2a2016" stroke-width="10" stroke-linecap="round"/>
+    <circle cx="-84" cy="132" r="9" fill="#ffe2a8"/><circle cx="84" cy="132" r="9" fill="#ffe2a8"/>
+    <circle cx="-84" cy="132" r="22" fill="url(#core)"/><circle cx="84" cy="132" r="22" fill="url(#core)"/>
+    <!-- beam to the sample -->
+    <rect x="-16" y="110" width="32" height="250" fill="url(#beam)"/>
+    <rect x="-32" y="110" width="64" height="250" fill="url(#beam)" opacity="0.35" filter="url(#blur8)"/>
+    <path d="M-84 140 Q-40 230 -6 340 M84 140 Q40 230 6 340" stroke="#ffd08a" stroke-width="2" fill="none" opacity="0.7"/>
+    <circle cx="0" cy="112" r="130" fill="url(#core)"/>
+    <rect x="-330" y="110" width="660" height="4" fill="url(#flare)"/>
+    <!-- sample cart -->
+    <path d="M-40 356 H40 L32 392 H-32 Z" fill="#2a2016" stroke="#0e0a06" stroke-width="2"/>
+    <circle cx="0" cy="350" r="34" fill="url(#core)" opacity="0.8"/>
+  </g>
+
+  <!-- left: blueprint panel with the title -->
+  <rect width="1000" height="458" fill="url(#shade)"/>
+  <rect x="0" y="0" width="420" height="458" fill="url(#grid)"/>
+  <rect x="0" y="0" width="420" height="458" fill="url(#grid5)"/>
+  <path d="M420 0 V458" stroke="#3a6ba8" stroke-opacity="0.35" stroke-width="1"/>
+
+  <rect x="52" y="150" width="6" height="118" fill="#e37226"/>
+  <text x="74" y="214" font-family="DIN Condensed" font-weight="bold" font-size="92" letter-spacing="3" fill="#ffffff">MESA</text>
+  <text x="74" y="268" font-family="DIN Condensed" font-weight="bold" font-size="56" letter-spacing="12" fill="#e37226">RADIANT</text>
+  <text x="76" y="304" font-family="Menlo" font-size="13" letter-spacing="3" fill="#e3b12c">LEVEL EDITOR // SOURCE VMF</text>
+
+  <!-- HUD corners -->
+  <path d="M24 24 H64 M24 24 V64" stroke="#e3b12c" stroke-width="2" fill="none" opacity="0.8"/>
+  <path d="M976 434 H936 M976 434 V394" stroke="#e3b12c" stroke-width="2" fill="none" opacity="0.8"/>
+  <text x="76" y="420" font-family="Menlo" font-size="11" letter-spacing="2" fill="#99a1af">BUILD 2026.12 · VMF · FGD · VPK</text>
+  <rect x="52" y="410" width="14" height="14" fill="none" stroke="#e37226" stroke-width="2"/>
+</svg>

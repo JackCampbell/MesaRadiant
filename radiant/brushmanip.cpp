@@ -21,6 +21,9 @@
 
 #include "brushmanip.h"
 
+#include <set>
+#include <sstream>
+
 
 #include "gtkutil/widget.h"
 #include "gtkmisc.h"
@@ -34,6 +37,8 @@
 #include "xywindow.h"
 #include "preferences.h"
 #include "ihotspot.h"
+#include "filters.h"
+#include "rayselect.h"
 
 void Brush_ConstructCuboid( Brush& brush, const AABB& bounds, const char* shader, const TextureProjection& projection ){
 	const unsigned char box[3][2] = { { 0, 1 }, { 2, 0 }, { 1, 2 } };
@@ -748,6 +753,55 @@ void Scene_BrushProjectTexture_Selected( scene::Graph& graph, const texdef_t& te
 	SceneChangeNotify();
 }
 
+void Valve220_rotate( TextureProjection& projection, float angle ); // brush_primit.cpp
+void Scene_BrushProjectTextureFace_Selected( scene::Graph& graph, const texdef_t& texdef, bool components ){
+	const auto project = [&texdef]( Face& face ){
+		const Vector3 normal = face.plane3().normal();
+		if ( g_bp_globals.m_texdefTypeId != TEXDEFTYPEID_VALVE )
+			return face.ProjectTexture( texdef, &normal );
+		// Hammer's Align to Face (CMapFace::InitializeTextureAxes): V from the nearest axis' down vector, U = normal x V,
+		// then V = U x normal; flat floors and walls keep the world alignment, sloped faces get it laid onto them
+		static const Vector3 normals[6] = { { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, { 0, 1, 0 }, { -1, 0, 0 }, { 1, 0, 0 } };
+		static const Vector3 downs[6] = { { 0, -1, 0 }, { 0, -1, 0 }, { 0, 0, -1 }, { 0, 0, -1 }, { 0, 0, -1 }, { 0, 0, -1 } };
+		std::size_t best = 0;
+		float bestDot = 0;
+		for ( std::size_t i = 0; i < 6; ++i )
+			if ( const float dot = vector3_dot( normal, normals[i] ); dot >= bestDot )
+				bestDot = dot, best = i;
+		TextureProjection projection;
+		face.GetTexdef( projection );
+		projection.m_texdef = texdef;
+		projection.m_basis_s = vector3_normalised( vector3_cross( normal, downs[best] ) );
+		projection.m_basis_t = vector3_normalised( vector3_cross( projection.m_basis_s, normal ) );
+		Valve220_rotate( projection, texdef.rotate );
+		face.SetTexdef( projection );
+	};
+	if ( components )
+		Scene_ForEachSelectedBrushFace( graph, project );
+	else
+		Scene_ForEachSelectedBrush_ForEachFace( graph, project );
+	SceneChangeNotify();
+}
+
+void Scene_BrushSetUVMatrix_Selected( scene::Graph& graph, const float u[5], const float v[5], bool components ){
+	const auto set = [u, v]( Face& face ){
+		TextureProjection projection;
+		face.GetTexdef( projection );
+		projection.m_basis_s = Vector3( u[0], u[1], u[2] );
+		projection.m_basis_t = Vector3( v[0], v[1], v[2] );
+		projection.m_texdef.shift[0] = u[3];
+		projection.m_texdef.shift[1] = v[3];
+		projection.m_texdef.scale[0] = u[4];
+		projection.m_texdef.scale[1] = v[4];
+		face.SetTexdef( projection );
+	};
+	if ( components )
+		Scene_ForEachSelectedBrushFace( graph, set );
+	else
+		Scene_ForEachSelectedBrush_ForEachFace( graph, set );
+	SceneChangeNotify();
+}
+
 void Scene_BrushProjectTexture_Component_Selected( scene::Graph& graph, const texdef_t& texdef, const Vector3* direction ){
 	Scene_ForEachSelectedBrushFace( graph, FaceProjectTexture( texdef, direction ) );
 	SceneChangeNotify();
@@ -913,6 +967,38 @@ void Scene_BrushSelectByShader( scene::Graph& graph, const char* name ){
 
 void Scene_BrushSelectByShader_Component( scene::Graph& graph, const char* name ){
 	Scene_ForEachSelectedBrush_ForEachFaceInstance( graph, FaceSelectByShader( name ) );
+}
+
+int Scene_nextFaceId(){
+	int max = 0;
+	Scene_ForEachBrush_ForEachFace( GlobalSceneGraph(), [&max]( Face& face ){ max = std::max( max, face.m_id ); } );
+	return max + 1;
+}
+
+void Scene_SelectFacesById( const char* ids ){
+	std::set<int> wanted;
+	std::istringstream stream( ids );
+	for ( int id; stream >> id; )
+		wanted.insert( id );
+	GlobalSelectionSystem().setSelectedAllComponents( false );
+	Scene_ForEachBrush_ForEachFaceInstance( GlobalSceneGraph(), [&wanted]( FaceInstance& face ){
+		if ( face.getFace().m_id > 0 && wanted.contains( face.getFace().m_id ) )
+			face.setSelected( SelectionSystem::eFace, true );
+	} );
+}
+
+CopiedString Scene_SelectedFaceIds(){
+	int next = 0;
+	StringOutputStream ids( 64 );
+	Scene_ForEachSelectedBrushFace( GlobalSceneGraph(), [&]( Face& face ){
+		if ( face.m_id <= 0 ) {
+			if ( next == 0 )
+				next = Scene_nextFaceId();
+			face.m_id = next++;
+		}
+		ids << ( ids.empty() ? "" : " " ) << face.m_id;
+	} );
+	return ids.c_str();
 }
 
 
@@ -1182,11 +1268,51 @@ filter_brush_all_faces g_filter_brush_detail( &g_filter_face_detail );
 filter_face_shader_prefix g_filter_face_decals( "textures/decals/" );
 filter_brush_any_face g_filter_brush_decals( &g_filter_face_decals );
 
+// Game View: Source tool faces, but the sky, which the game draws
+class filter_face_tool : public FaceFilter
+{
+public:
+	bool filter( const Face& face ) const override {
+		return shader_equal_n( face.GetShader(), "materials/tools/", 16 )
+		    && !shader_equal_n( face.GetShader(), "materials/tools/toolsskybox", 27 );
+	}
+};
+filter_face_tool g_filter_face_tool;
+filter_brush_all_faces g_filter_brush_tool( &g_filter_face_tool );
+filter_face_shader g_filter_face_nodraw( "materials/tools/toolsnodraw" ); // Source
+filter_brush_all_faces g_filter_brush_nodraw( &g_filter_face_nodraw );
+filter_face_shader g_filter_face_nodraw_q3( "textures/common/nodraw" );
+filter_brush_all_faces g_filter_brush_nodraw_q3( &g_filter_face_nodraw_q3 );
+
+// Source: a hint brush is toolshint on the cutting faces, toolsskip on the rest
+filter_face_shader g_filter_face_hint_source( "materials/tools/toolshint" );
+filter_brush_any_face g_filter_brush_hint_source( &g_filter_face_hint_source );
+filter_face_shader g_filter_face_skip_source( "materials/tools/toolsskip" );
+filter_brush_all_faces g_filter_brush_skip_source( &g_filter_face_skip_source );
+
+// Source: toolsinvisible, toolsinvisibleladder, invismetal, invismetal_grate
+filter_face_shader_prefix g_filter_face_invisible( "materials/tools/toolsinvisible" );
+filter_brush_all_faces g_filter_brush_invisible( &g_filter_face_invisible );
+filter_face_shader_prefix g_filter_face_invismetal( "materials/tools/invismetal" );
+filter_brush_all_faces g_filter_brush_invismetal( &g_filter_face_invismetal );
+
 filter_face_flags g_filter_face_sky( QER_SKY );
 filter_brush_any_face g_filter_brush_sky( &g_filter_face_sky );
 
 
+class filter_face_custom : public FaceFilter
+{
+public:
+	bool filter( const Face& face ) const override {
+		return CustomFilters_matchMaterial( face.GetShader() );
+	}
+};
+filter_face_custom g_filter_face_custom;
+filter_brush_all_faces g_filter_brush_custom( &g_filter_face_custom );
+
 void BrushFilters_construct(){
+	add_brush_filter( g_filter_brush_custom, EXCLUDE_CUSTOM );
+	add_face_filter( g_filter_face_custom, EXCLUDE_CUSTOM );
 	add_brush_filter( g_filter_brush_clip, EXCLUDE_CLIP );
 	add_brush_filter( g_filter_brush_clip_q2, EXCLUDE_CLIP );
 	add_brush_filter( g_filter_brush_weapclip, EXCLUDE_CLIP );
@@ -1220,6 +1346,18 @@ void BrushFilters_construct(){
 	add_brush_filter( g_filter_brush_lightgrid, EXCLUDE_LIGHTGRID );
 	add_brush_filter( g_filter_brush_decals, EXCLUDE_DECALS );
 	add_brush_filter( g_filter_brush_sky, EXCLUDE_SKY );
+	add_brush_filter( g_filter_brush_tool, EXCLUDE_GAMEVIEW );
+	add_face_filter( g_filter_face_tool, EXCLUDE_GAMEVIEW );
+	add_brush_filter( g_filter_brush_nodraw, EXCLUDE_NODRAW );
+	add_face_filter( g_filter_face_nodraw, EXCLUDE_NODRAW );
+	add_brush_filter( g_filter_brush_nodraw_q3, EXCLUDE_NODRAW );
+	add_face_filter( g_filter_face_nodraw_q3, EXCLUDE_NODRAW );
+	add_brush_filter( g_filter_brush_hint_source, EXCLUDE_HINTSSKIPS );
+	add_brush_filter( g_filter_brush_skip_source, EXCLUDE_HINTSSKIPS );
+	add_brush_filter( g_filter_brush_invisible, EXCLUDE_INVISIBLE );
+	add_face_filter( g_filter_face_invisible, EXCLUDE_INVISIBLE );
+	add_brush_filter( g_filter_brush_invismetal, EXCLUDE_INVISIBLE );
+	add_face_filter( g_filter_face_invismetal, EXCLUDE_INVISIBLE );
 }
 
 #if 0
@@ -1507,10 +1645,121 @@ void Texdef_ToggleMoveVLock(){
 
 
 
+// nearest hit of the ray on a visible, unselected brush or model; tool textures other than nodraw are passed through;
+// a displacement is hit on its displaced surface, as drawn; a model hit leaves *hitFace null and plane on its triangle
+bool Scene_raycastBrushes( const Vector3& origin, const Vector3& dir, Vector3& hit, Plane3& plane, Face** hitFace ){
+	double best = DBL_MAX;
+	Scene_forEachVisibleBrush( GlobalSceneGraph(), [&]( BrushInstance& brush ){
+		if ( brush.isSelected() || ( brush.parent() != nullptr && Instance_isSelected( *brush.parent() ) ) )
+			return;
+		bool displacement = false;
+		Brush_forEachFace( brush.getBrush(), [&]( Face& face ){
+			const Face::DispMesh* mesh = face.isDisplacement() ? face.displacementMesh() : nullptr;
+			if ( mesh == nullptr )
+				return;
+			displacement = true;
+			for ( std::size_t i = 0; i + 2 < mesh->indices.size(); i += 3 ) { // Moller-Trumbore
+				const Vector3& a = mesh->points[mesh->indices[i]], &b = mesh->points[mesh->indices[i + 1]], &c = mesh->points[mesh->indices[i + 2]];
+				const Vector3 e1 = b - a, e2 = c - a, pv = vector3_cross( dir, e2 );
+				const double det = vector3_dot( e1, pv );
+				if ( std::fabs( det ) < 1e-9 )
+					continue;
+				const Vector3 tv = origin - a;
+				const double u = vector3_dot( tv, pv ) / det;
+				if ( u < 0 || u > 1 )
+					continue;
+				const Vector3 qv = vector3_cross( tv, e1 );
+				const double v = vector3_dot( dir, qv ) / det, t = vector3_dot( e2, qv ) / det;
+				if ( v < 0 || u + v > 1 || t < 0 || t >= best )
+					continue;
+				Vector3 n = vector3_normalised( vector3_cross( e1, e2 ) );
+				if ( vector3_dot( n, dir ) > 0 )
+					n = -n; // facing the ray
+				best = t;
+				hit = origin + dir * float( t );
+				plane = Plane3( n, vector3_dot( n, hit ) );
+				if ( hitFace != nullptr )
+					*hitFace = &face;
+			}
+		} );
+		if ( displacement ) // its other faces aren't drawn
+			return;
+		double enter = -DBL_MAX, exit = DBL_MAX;
+		Face* in = nullptr;
+		bool miss = false;
+		Brush_forEachFace( brush.getBrush(), [&]( Face& face ){
+			const Plane3& p = face.getPlane().plane3();
+			const double denom = vector3_dot( p.normal(), dir ), num = p.dist() - vector3_dot( p.normal(), origin );
+			if ( denom == 0 )
+				miss |= num < 0;
+			else if ( denom < 0 ) {
+				if ( num / denom > enter ) {
+					enter = num / denom;
+					in = &face;
+				}
+			}
+			else
+				exit = std::min( exit, num / denom );
+		} );
+		if ( miss || in == nullptr || enter > exit || enter < 0 || enter >= best )
+			return;
+		const std::string_view shader( in->GetShader() );
+		if ( shader.find( "tools/" ) != std::string_view::npos && shader.find( "toolsnodraw" ) == std::string_view::npos )
+			return;
+		best = enter;
+		hit = origin + dir * float( enter );
+		plane = in->getPlane().plane3();
+		if ( hitFace != nullptr )
+			*hitFace = in;
+	} );
+	Vector3 normal;
+	const float reach = best == DBL_MAX ? FLT_MAX : float( best );
+	if ( const float t = Scene_raycastModels( origin, dir, reach, normal, true ); t < reach ) {
+		best = t;
+		hit = origin + dir * t;
+		plane = Plane3( normal, vector3_dot( normal, hit ) );
+		if ( hitFace != nullptr )
+			*hitFace = nullptr;
+	}
+	return best != DBL_MAX;
+}
+
+// each selected object falls straight down until its bounds rest on the brush below its centre
+void Selection_DropToFloor(){
+	UndoableCommand undo( "dropToFloor" );
+	std::vector<std::pair<scene::Instance*, float>> drops;
+	class Walk : public SelectionSystem::Visitor
+	{
+		std::vector<std::pair<scene::Instance*, float>>& m_drops;
+	public:
+		Walk( std::vector<std::pair<scene::Instance*, float>>& drops ) : m_drops( drops ){
+		}
+		void visit( scene::Instance& instance ) const override {
+			const AABB& bounds = instance.worldAABB();
+			Vector3 hit;
+			Plane3 plane;
+			if ( aabb_valid( bounds ) && Scene_raycastBrushes( bounds.origin, Vector3( 0, 0, -1 ), hit, plane, nullptr ) )
+				m_drops.emplace_back( &instance, hit.z() - ( bounds.origin.z() - bounds.extents.z() ) );
+		}
+	};
+	GlobalSelectionSystem().foreachSelected( Walk( drops ) );
+	for ( auto [ instance, dz ] : drops )
+		if ( Transformable* transform = Instance_getTransformable( *instance ) ) {
+			transform->setType( TRANSFORM_PRIMITIVE );
+			transform->setRotation( c_rotation_identity );
+			transform->setTranslation( Vector3( 0, 0, dz ) );
+			transform->freezeTransform();
+		}
+	if ( drops.empty() )
+		globalWarningStream() << "Drop to floor: nothing below the selection\n";
+	SceneChangeNotify();
+}
+
 void Brush_registerCommands(){
 	GlobalToggles_insert( "TogTexLock", makeCallbackF( Texdef_ToggleMoveLock ), ToggleItem::AddCallbackCaller( g_texdef_movelock_item ), QKeySequence( "Shift+T" ) );
 	GlobalToggles_insert( "TogTexVertexLock", makeCallbackF( Texdef_ToggleMoveVLock ), ToggleItem::AddCallbackCaller( g_texdef_moveVlock_item ) );
 
+	GlobalCommands_insert( "DropToFloor", makeCallbackF( Selection_DropToFloor ) );
 	GlobalCommands_insert( "BrushPrism", BrushPrefab::SetCaller( g_brushprism ) );
 	GlobalCommands_insert( "BrushCone", BrushPrefab::SetCaller( g_brushcone ) );
 	GlobalCommands_insert( "BrushSphere", BrushPrefab::SetCaller( g_brushsphere ) );
@@ -1530,6 +1779,8 @@ void Brush_registerCommands(){
 }
 
 void Brush_constructMenu( QMenu* menu ){
+	create_menu_item_with_mnemonic( menu, "Drop to Floor", "DropToFloor" );
+	menu->addSeparator();
 	create_menu_item_with_mnemonic( menu, "Prism...", "BrushPrism" );
 	create_menu_item_with_mnemonic( menu, "Cone...", "BrushCone" );
 	create_menu_item_with_mnemonic( menu, "Sphere...", "BrushSphere" );

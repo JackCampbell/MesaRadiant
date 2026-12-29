@@ -84,6 +84,10 @@ public:
 	GLint m_texture7;
 	GLint m_textureSkyBox;
 	Vector4 m_colour;
+	Vector3 m_tint{ 1, 1, 1 }; // textured: the texture times this
+	bool m_editorOnly = false; // an editor model, sprite or helper: "Render Light" leaves it unlit
+	class IShader* m_texShader = nullptr; // Source material whose texture matrix / animated frame / $detail scale this pass draws with
+	bool m_texDetail = false; // the $detail pass of m_texShader
 	GLenum m_blend_src, m_blend_dst;
 	GLenum m_depthfunc;
 	GLenum m_alphafunc;

@@ -38,6 +38,7 @@ enum class ETheme{
 	Fusion,
 	Dark,
 	Darker,
+	BlackMesa,
 };
 
 static ETheme s_theme = ETheme::Dark;
@@ -150,6 +151,34 @@ void theme_set( ETheme theme ){
 
 		qApp->setStyleSheet( load_qss( "darker.qss" ) );
 	}
+	else if( theme == ETheme::BlackMesa ){ // blackmesagame.com palette: void black, accent orange, HUD amber, blueprint blue
+		set_icon_theme( false );
+		qApp->setStyle( "Fusion" );
+		QPalette p;
+		const QColor window( 23, 23, 23 ), base( 12, 12, 12 ), text( 229, 231, 235 ), disabled( 106, 114, 130 );
+		const QColor orange( 227, 114, 38 ), amber( 227, 177, 44 ), blueprint( 58, 107, 168 );
+		p.setColor( QPalette::Window, window );
+		p.setColor( QPalette::WindowText, text );
+		p.setColor( QPalette::Disabled, QPalette::WindowText, disabled );
+		p.setColor( QPalette::Base, base );
+		p.setColor( QPalette::AlternateBase, QColor( 18, 20, 24 ) );
+		p.setColor( QPalette::ToolTipBase, QColor( 20, 20, 20 ) );
+		p.setColor( QPalette::ToolTipText, text );
+		p.setColor( QPalette::Text, text );
+		p.setColor( QPalette::Disabled, QPalette::Text, disabled );
+		p.setColor( QPalette::Disabled, QPalette::Light, QColor( 10, 10, 10 ) );
+		p.setColor( QPalette::Button, QColor( 30, 30, 30 ) );
+		p.setColor( QPalette::ButtonText, text );
+		p.setColor( QPalette::Disabled, QPalette::ButtonText, disabled );
+		p.setColor( QPalette::BrightText, amber );
+		p.setColor( QPalette::Link, blueprint );
+		p.setColor( QPalette::Highlight, orange );
+		p.setColor( QPalette::Inactive, QPalette::Highlight, QColor( 140, 72, 26 ) );
+		p.setColor( QPalette::HighlightedText, QColor( 10, 10, 10 ) );
+		p.setColor( QPalette::Disabled, QPalette::HighlightedText, disabled );
+		qApp->setPalette( p );
+		qApp->setStyleSheet( load_qss( "blackmesa.qss" ) );
+	}
 
 	defaults.is1stThemeApplication = false;
 }
@@ -159,7 +188,7 @@ void theme_construct_menu( class QMenu *menu ){
 	m->setTearOffEnabled( g_Layout_enableDetachableMenus.m_value );
 	auto *group = new QActionGroup( m );
 
-	for( const auto *name : { "Default", "Fusion", "Dark", "Darker" } )
+	for( const auto *name : { "Default", "Fusion", "Dark", "Darker", "Black Mesa" } )
 	{
 		auto *a = m->addAction( name );
 		a->setCheckable( true );

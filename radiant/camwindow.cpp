@@ -25,7 +25,23 @@
 // Leonardo Zide (leo@lokigames.com)
 //
 
+#include "displacement.h"
+#include "entity.h"
+#include "imodel.h"
+#include <QTimer>
+#include <map>
+#include <QPointer>
+#include <QSlider>
+#include <QLabel>
+#include <QHBoxLayout>
+#include <QGridLayout>
+#include <deque>
+#include <functional>
+#include <QCursor>
+#include <QInputDialog>
+#include <QElapsedTimer>
 #include "camwindow.h"
+#include "ientity.h"
 
 #include "debugging/debugging.h"
 
@@ -55,6 +71,8 @@
 #include "xywindow.h"
 #include "windowobservers.h"
 #include "renderstate.h"
+#include "ishaders.h"
+#include "map.h"
 
 #include "timer.h"
 
@@ -149,16 +167,23 @@ void CameraMovedNotify(){
 struct camwindow_globals_private_t
 {
 	int m_nMoveSpeed = 500;
+	int m_q3MoveSpeed = 500;   // Q3Radiant drive: units a second at full deflection, and while D/C are held
+	float m_q3TurnSpeed = 90;  // Q3Radiant drive: degrees a second at full deflection, and while A/Z are held
 	int m_time_toMaxSpeed = 200;
 	int m_nScrollMoveSpeed = 100;
 	bool m_bZoomToPointer = true;
 	float m_strafeSpeed = 1;
 	float m_angleSpeed = 3;
 	bool m_bCamInverseMouse = false;
+	bool m_bQ3Mouse = false; // Q3Radiant: holding the right button drives the camera by the cursor's offset from the centre
 	bool m_bCamDiscrete = true;
 	bool m_bCubicClipping = false;
 	int m_strafeMode = 3;
 	bool m_bFaceWire = true;
+	bool m_bOutlineModels = false;
+	bool m_bRenderFog = false; // the map's env_fog_controller fogs the 3D view
+	bool m_bShowFps = true; // frames per second in the top right corner
+	bool m_bRenderSkybox = true; // tools/toolsskybox faces show the worldspawn's skyname // "Glow selection": selected model entities outlined, not overlaid
 	bool m_bFaceFill = true;
 	int m_MSAA = 8;
 	bool m_bShowWorkzone = true;
@@ -363,6 +388,35 @@ void Camera_setAngles( camera_t& camera, const Vector3& angles ){
 	CameraMovedNotify();
 }
 
+
+// Q3Radiant's right-button drive (its Cam_MouseControl): the cursor above / below the centre moves forward / back, left /
+// right of it turns, faster the further out; called on a timer while the button is held. pitch / lift: -1, 0, 1 for the
+// look up/down and move up/down keys held meanwhile. strafe (Ctrl held, as Q3Radiant's Ctrl+right button): left / right
+// of the centre slides sideways, above / below it rises / sinks, without turning
+void Camera_Q3MouseControl( camera_t& camera, float x, float y, int pitch, int lift, bool strafe ){
+	float xf = ( x - camera.width / 2.f ) / ( camera.width / 2.f );
+	const float yf = ( y - camera.height / 2.f ) / ( camera.height / 2.f );
+	if ( strafe ) {
+		const auto dead = []( float f ){ return f < 0 ? std::min( f + 0.1f, 0.f ) : std::max( f - 0.1f, 0.f ); };
+		const float dt = 0.016f;
+		Camera_Move_updateAxes( camera );
+		camera.origin += camera.right * ( dead( xf ) * dt * g_camwindow_globals_private.m_q3MoveSpeed );
+		camera.origin[2] -= dead( yf ) * dt * g_camwindow_globals_private.m_q3MoveSpeed; // above the centre: up
+		xf = 0; // no turning; the keys below still act
+	}
+	xf *= 1.0f - std::fabs( yf );
+	xf = xf < 0 ? std::min( xf + 0.1f, 0.f ) : std::max( xf - 0.1f, 0.f ); // a dead zone around the centre line
+	const float dt = 0.016f; // the timer's tick: full deflection is the Q3 move speed in units and the Q3 turn speed in degrees a second
+	camera.angles[CAMERA_YAW] -= xf * dt * g_camwindow_globals_private.m_q3TurnSpeed;
+	Camera_Move_updateAxes( camera ); // forward along the new yaw, kept level as in Q3Radiant (was left from before)
+	if ( !strafe )
+		camera.origin -= camera.forward * ( yf * dt * g_camwindow_globals_private.m_q3MoveSpeed ); // above the centre: forward
+	camera.angles[CAMERA_PITCH] = std::clamp( camera.angles[CAMERA_PITCH] + pitch * dt * g_camwindow_globals_private.m_q3TurnSpeed, -90.f, 90.f );
+	camera.origin[2] += lift * dt * g_camwindow_globals_private.m_q3MoveSpeed;
+	Camera_updateModelview( camera );
+	camera.m_update();
+	CameraMovedNotify();
+}
 
 void Camera_FreeMove( camera_t& camera, int dx, int dy ){
 	// free strafe mode, toggled by the ctrl key with optional shift for forward movement
@@ -933,6 +987,7 @@ class CamWnd
 
 	static Shader* m_state_select0;
 	static Shader* m_state_select1;
+	static Shader* m_state_outline;
 	static Shader* m_state_wire;
 	static Shader* m_state_facewire;
 	static Shader* m_state_workzone;
@@ -977,8 +1032,10 @@ public:
 		m_state_wire = GlobalShaderCache().capture( "$CAM_WIRE" );
 		m_state_select0 = GlobalShaderCache().capture( "$CAM_OVERLAY" );
 		m_state_select1 = GlobalShaderCache().capture( "$CAM_HIGHLIGHT" );
+		m_state_outline = GlobalShaderCache().capture( "$CAM_OUTLINE" );
 	}
 	static void releaseStates(){
+		GlobalShaderCache().release( "$CAM_OUTLINE" );
 		GlobalShaderCache().release( "$CAM_HIGHLIGHT" );
 		GlobalShaderCache().release( "$CAM_OVERLAY" );
 		GlobalShaderCache().release( "$CAM_WIRE" );
@@ -1015,6 +1072,7 @@ private:
 
 Shader* CamWnd::m_state_select0 = 0;
 Shader* CamWnd::m_state_select1 = 0;
+Shader* CamWnd::m_state_outline = 0;
 Shader* CamWnd::m_state_wire = 0;
 Shader* CamWnd::m_state_facewire = 0;
 Shader* CamWnd::m_state_workzone = 0;
@@ -1504,6 +1562,39 @@ void CamWnd_Move_Discrete_Import( CamWnd& camwnd, bool value ){
 	}
 }
 
+// Q3Radiant keys, with the Q3Radiant mouse: A/Z look up/down, D/C move up/down, strafe on , and . (Delete and
+// Clear Selection keep Backspace/Delete and Escape); off: back to the built-in keys
+// ponytail: off resets these keys to the built-in ones, not to keys the user set in the shortcut editor
+void CamWnd_Add_Handlers_Move( CamWnd& camwnd );
+void CamWnd_Remove_Handlers_Move( CamWnd& camwnd );
+static void CamWnd_setQ3Keys( CamWnd& camwnd, bool on ){
+	const std::pair<const char*, QKeySequence> keys[] = {
+		{ "CameraAngleUp", QKeySequence( Qt::Key_A ) }, { "CameraAngleDown", QKeySequence( Qt::Key_Z ) },
+		{ "CameraUp", QKeySequence( Qt::Key_D ) }, { "CameraDown", QKeySequence( Qt::Key_C ) },
+		{ "CameraStrafeLeft", QKeySequence( Qt::Key_Comma ) }, { "CameraStrafeRight", QKeySequence( Qt::Key_Period ) },
+		{ "DeleteSelection", QKeySequence() }, { "UnSelectSelection", QKeySequence() } };
+	if ( !camwnd.m_bFreeMove )
+		CamWnd_Remove_Handlers_Move( camwnd );
+	command_disconnect_accelerator( "DeleteSelection" );
+	command_disconnect_accelerator( "UnSelectSelection" );
+	for ( const auto& [name, key] : keys )
+		GlobalShortcuts_setKey( name, on ? &key : nullptr );
+	if ( !camwnd.m_bFreeMove )
+		CamWnd_Add_Handlers_Move( camwnd );
+	command_connect_accelerator( "DeleteSelection" );
+	command_connect_accelerator( "UnSelectSelection" );
+}
+
+void CamWnd_Q3_Import( bool value ){
+	if ( g_camwnd != 0 && value != g_camwindow_globals_private.m_bQ3Mouse )
+		CamWnd_setQ3Keys( *g_camwnd, value );
+	g_camwindow_globals_private.m_bQ3Mouse = value;
+}
+
+bool CamWnd_q3Controls(){
+	return g_camwindow_globals_private.m_bQ3Mouse;
+}
+
 void CamWnd_Move_Discrete_Import( bool value ){
 	if ( g_camwnd != 0 ) {
 		CamWnd_Move_Discrete_Import( *g_camwnd, value );
@@ -1570,14 +1661,58 @@ void CamWnd_Remove_Handlers_FreeMove( CamWnd& camwnd ){
 	KeyEvent_disconnect( "CameraFreeFocus" );
 }
 
+static std::function<void( Entity* )> g_camEntityPick;
+static bool g_camEntityPicked = false; // its mouse up isn't the view's either
+static std::function<void( const Vector3& )> g_camPointPick;
+void CamWnd_pickPoint( std::function<void( const Vector3& )> pick ){
+	g_camPointPick = std::move( pick );
+}
+void CamWnd_pickEntity( std::function<void( Entity* )> pick ){
+	g_camEntityPick = std::move( pick );
+}
+
 class CamGLWidget : public QOpenGLWidget
 {
 	CamWnd& m_camwnd;
 	FBO *m_fbo{};
 	qreal m_scale;
 public:
+	QTimer m_q3Drive; // Q3Radiant mouse: ticks while the right button is held
+	std::set<int> m_q3Held; // the camera keys held while driving (q3Key): the drive applies them every tick
+	// 1 look up, 2 look down, 3 move up, 4 move down: the key as bound now (A/Z, D/C with the Q3Radiant controls), else 0
+	static int q3Key( const QKeyEvent* event ){
+		const QKeySequence key( event->keyCombination() );
+		int i = 0;
+		for ( const char* name : { "CameraAngleUp", "CameraAngleDown", "CameraUp", "CameraDown" } ) {
+			++i;
+			if ( const QKeySequence& bound = GlobalShortcuts_insert( name ); !bound.isEmpty() && bound == key )
+				return i;
+		}
+		return 0;
+	}
 	CamGLWidget( CamWnd& camwnd ) : QOpenGLWidget(), m_camwnd( camwnd ) {
 		setMouseTracking( true );
+		m_q3Drive.setInterval( 16 );
+		QObject::connect( &m_q3Drive, &QTimer::timeout, [this]{
+			const QPointF p = mapFromGlobal( QCursor::pos() ) * m_scale;
+			Camera_Q3MouseControl( m_camwnd.getCamera(), p.x(), p.y(), m_q3Held.count( 1 ) - m_q3Held.count( 2 ), m_q3Held.count( 3 ) - m_q3Held.count( 4 ),
+			                       modifiers_for_state( QApplication::queryKeyboardModifiers() ) == c_modifierControl ); // Ctrl now: strafe
+		} );
+	}
+	// while driving, the camera keys come here (not to their one-step shortcuts) and act every tick with the drive
+	bool event( QEvent *event ) override {
+		if ( m_q3Drive.isActive() && ( event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease ) ) {
+			const auto *key = static_cast<QKeyEvent*>( event );
+			if ( const int action = q3Key( key ) ) {
+				if ( event->type() != QEvent::KeyRelease )
+					m_q3Held.insert( action );
+				else if ( !key->isAutoRepeat() )
+					m_q3Held.erase( action );
+				event->accept();
+				return true;
+			}
+		}
+		return QOpenGLWidget::event( event );
 	}
 
 	~CamGLWidget() override {
@@ -1605,6 +1740,10 @@ protected:
 	}
 	void paintGL() override
 	{
+		// moved to a screen with another pixel ratio (Retina 2, a plain monitor 1): Qt does not call resizeGL for it, and
+		// the old ratio would scale the mouse (a dragged brush ran ahead of the cursor) and the view
+		if ( devicePixelRatioF() != m_scale )
+			resizeGL( width(), height() );
 		if( m_fbo->m_samples != g_camwindow_globals_private.m_MSAA ){
 			delete m_fbo;
 			m_fbo = new FBO( m_camwnd.getCamera().width, m_camwnd.getCamera().height, true, g_camwindow_globals_private.m_MSAA );
@@ -1623,6 +1762,49 @@ protected:
 	}
 
 	void mousePressEvent( QMouseEvent *event ) override {
+		if ( !m_camwnd.m_bFreeMove && g_camPointPick && event->button() == Qt::LeftButton ) {
+			setFocus();
+			const auto e = scaledEvent( event );
+			const camera_t& camera = m_camwnd.getCamera();
+			std::optional<Vector3> Camera_surfacePoint( const View& view, int width, int height, float x, float y ); // entity.cpp
+			g_camEntityPicked = true;
+			if ( const auto point = Camera_surfacePoint( *camera.m_view, camera.width, camera.height, e.position().x(), e.position().y() ) )
+				std::exchange( g_camPointPick, nullptr )( *point );
+			else
+				globalWarningStream() << "Pick: nothing under the cursor\n";
+			return;
+		}
+		if ( !m_camwnd.m_bFreeMove && g_camEntityPick && event->button() == Qt::LeftButton ) {
+			setFocus();
+			const auto e = scaledEvent( event );
+			const camera_t& camera = m_camwnd.getCamera();
+			Entity* Scene_pickNamedEntity( const View& view, float x, float y, int width, int height ); // selection.cpp
+			const auto pick = std::exchange( g_camEntityPick, nullptr );
+			g_camEntityPicked = true;
+			pick( Scene_pickNamedEntity( *camera.m_view, e.position().x(), e.position().y(), camera.width, camera.height ) );
+			return;
+		}
+		if ( !m_camwnd.m_bFreeMove && EntityPlace_active() && event->button() == Qt::LeftButton ) {
+			setFocus();
+			const auto e = scaledEvent( event );
+			const camera_t& camera = m_camwnd.getCamera();
+			EntityPlace_click( *camera.m_view, camera.width, camera.height, e.position().x(), e.position().y() );
+			return;
+		}
+		// displacement painting takes the left and right buttons
+		if ( !m_camwnd.m_bFreeMove && DispPaint_active() && ( event->button() == Qt::LeftButton || event->button() == Qt::RightButton ) ) {
+			setFocus();
+			const auto e = scaledEvent( event );
+			const camera_t& camera = m_camwnd.getCamera();
+			DispPaint_begin( *camera.m_view, camera.width, camera.height, e.position().x(), e.position().y(), event->button() == Qt::LeftButton );
+			return;
+		}
+		if ( !m_camwnd.m_bFreeMove && g_camwindow_globals_private.m_bQ3Mouse && event->button() == Qt::RightButton
+		  && ( modifiers_for_state( event->modifiers() ) == c_modifierNone || modifiers_for_state( event->modifiers() ) == c_modifierControl ) ) {
+			setFocus();
+			m_q3Drive.start();
+			return;
+		}
 		if( !m_camwnd.m_bFreeMove ){
 			setFocus();
 			selection_button_press( scaledEvent( event ), m_camwnd.m_window_observer );
@@ -1634,6 +1816,12 @@ protected:
 		}
 	}
 	void mouseMoveEvent( QMouseEvent *event ) override {
+		if ( DispPaint_painting() ) {
+			const auto e = scaledEvent( event );
+			const camera_t& camera = m_camwnd.getCamera();
+			DispPaint_drag( *camera.m_view, camera.width, camera.height, e.position().x(), e.position().y() );
+			return;
+		}
 		if( !m_camwnd.m_bFreeMove ){
 			m_camwnd.m_deferred_motion.motion( scaledEvent( event ) );
 			m_camwnd.getCamera().m_idleDraw.queueDraw( DeferredMotion2::InvokeCaller( m_camwnd.m_deferred_motion ), false );
@@ -1643,6 +1831,17 @@ protected:
 		}
 	}
 	void mouseReleaseEvent( QMouseEvent *event ) override {
+		if ( std::exchange( g_camEntityPicked, false ) )
+			return; // the pick's click
+		if ( event->button() == Qt::RightButton && m_q3Drive.isActive() ) {
+			m_q3Drive.stop();
+			m_q3Held.clear();
+			return;
+		}
+		if ( DispPaint_painting() ) {
+			DispPaint_end();
+			return;
+		}
 		if( !m_camwnd.m_bFreeMove ){
 			selection_button_release( scaledEvent( event ), m_camwnd.m_window_observer );
 		}
@@ -1668,6 +1867,9 @@ private:
 	}
 };
 
+static void ScriptedSequences_update();
+static void ScriptedSequences_selectionChanged( const Selectable& );
+static void AnimateModels_update();
 CamWnd::CamWnd() :
 	m_view( true ),
 	m_Camera( &m_view, ReferenceCaller<CamWnd, void(), CamWnd_Update>( *this ), CamWnd_selection_motion_freemove( *this ) ),
@@ -1691,8 +1893,14 @@ CamWnd::CamWnd() :
 	CamWnd_registerCommands( *this );
 
 	CamWnd_Add_Handlers_Move( *this );
+	if ( g_camwindow_globals_private.m_bQ3Mouse )
+		CamWnd_setQ3Keys( *this, true );
 
 	AddSceneChangeCallback( ReferenceCaller<CamWnd, void(), CamWnd_Update>( *this ) );
+	static auto scripted = ( AnimateModels_update(), // a saved "Animate Models" plays from the start
+	                         AddSceneChangeCallback( FreeCaller<void(), ScriptedSequences_update>() ),
+	                         GlobalSelectionSystem().addSelectionChangeCallback( FreeCaller<void(const Selectable&), ScriptedSequences_selectionChanged>() ), 1 );
+	(void)scripted;
 }
 
 CamWnd::~CamWnd(){
@@ -1822,15 +2030,17 @@ class CamRenderer : public Renderer
 	Shader* m_state_wire;
 	Shader* m_state_select0;
 	Shader* m_state_select1;
+	Shader* m_state_outline;
 	const Vector3& m_viewer;
 
 public:
-	CamRenderer( RenderStateFlags globalstate, Shader* facewire, Shader* wire, Shader* select0, Shader* select1, const Vector3& viewer ) :
+	CamRenderer( RenderStateFlags globalstate, Shader* facewire, Shader* wire, Shader* select0, Shader* select1, Shader* outline, const Vector3& viewer ) :
 		m_globalstate( globalstate ),
 		m_state_facewire( facewire ),
 		m_state_wire( wire ),
 		m_state_select0( select0 ),
 		m_state_select1( select1 ),
+		m_state_outline( outline ),
 		m_viewer( viewer ){
 		ASSERT_NOTNULL( select0 );
 	//	ASSERT_NOTNULL( select1 );
@@ -1862,20 +2072,27 @@ public:
 		m_state_stack.back().m_lights = &lights;
 	}
 	void addRenderable( const OpenGLRenderable& renderable, const Matrix4& world ) override {
-		if ( m_state_stack.back().m_highlight & ePrimitive ) {
+		const bool outlined = m_state_outline && m_state_stack.back().m_highlight & eOutline && m_state_stack.back().m_highlight & ePrimitive;
+		if ( outlined ) {
+			m_state_outline->addRenderable( renderable, world, m_state_stack.back().m_lights );
+		}
+		else if ( m_state_stack.back().m_highlight & ePrimitive ) {
 			m_state_select0->addRenderable( renderable, world, m_state_stack.back().m_lights );
 		}
 		else if ( m_state_wire && m_state_stack.back().m_highlight & ePrimitiveWire ) {
 			m_state_wire->addRenderable( renderable, world, m_state_stack.back().m_lights );
 		}
-		if ( m_state_select1 && m_state_stack.back().m_highlight & eFace ) {
+		if ( m_state_select1 && !outlined && m_state_stack.back().m_highlight & eFace ) {
 			m_state_select1->addRenderable( renderable, world, m_state_stack.back().m_lights );
 		}
 		if ( m_state_facewire && m_state_stack.back().m_highlight & eFaceWire ) {
 			m_state_facewire->addRenderable( renderable, world, m_state_stack.back().m_lights );
 		}
 
+		extern bool g_materialsPlaying; // selected: its moving materials play (renderstate.cpp)
+		g_materialsPlaying = ( m_state_stack.back().m_highlight & ( ePrimitive | eFace ) ) != 0;
 		m_state_stack.back().m_state->addRenderable( renderable, world, m_state_stack.back().m_lights );
+		g_materialsPlaying = false;
 	}
 
 	void render( const Matrix4& modelview, const Matrix4& projection ){
@@ -1902,6 +2119,529 @@ BoolExportCallback g_show_stats_callback( g_show_stats_caller );
 ToggleItem g_show_stats( g_show_stats_callback );
 */
 ToggleItem g_show_stats( BoolExportCaller( g_camwindow_globals.m_showStats ) );
+// 3D view playback of the models' default sequences, as Hammer's "Animate Models"
+// ponytail: poses every animated model in the map on each tick (CPU skinning); visible ones only if big maps lag
+bool g_animateModels = false;
+ToggleItem g_animate_models_item{ BoolExportCaller( g_animateModels ) };
+// with Animate Models only the models within this of the camera play (the selected ones always do); the range shrinks
+// while the frames run under 30 FPS and grows back to it above 50, as Render Light's light count does
+int g_animationRange = 2048;
+static float g_animationScale = 1;
+static float g_animationTickMs = 0; // the last tick's posing, which the frame's own time doesn't see
+static void Animation_adapt( float frameMs ){
+	const float ms = frameMs + g_animationTickMs;
+	if ( ms > 1000.f / 30 )
+		g_animationScale = std::max( g_animationScale * 0.75f, 0.05f );
+	else if ( ms < 1000.f / 50 )
+		g_animationScale = std::min( g_animationScale * 1.1f, 1.f );
+}
+static bool Animation_inRange( const scene::Instance& instance );
+static std::size_t Scene_animateModels( float time ){	///< returns the number of models playing
+	class Walker : public scene::Graph::Walker
+	{
+		float m_time;
+	public:
+		mutable std::size_t m_playing = 0;
+		Walker( float time ) : m_time( time ){
+		}
+		bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+			if ( ModelAnimated* animated = InstanceTypeCast<ModelAnimated>::cast( instance ) ) {
+				// the model instance sits under its entity's instance, which is the one selected
+				const bool selected = instance.parent() != nullptr && Instance_isSelected( *instance.parent() );
+				const bool play = selected || ( g_animateModels && m_time >= 0 && Animation_inRange( instance ) );
+				animated->animate( play ? m_time : -1 );
+				m_playing += play;
+			}
+			return true;
+		}
+	};
+	Walker walker( time );
+	GlobalSceneGraph().traverse( walker );
+	return walker.m_playing;
+}
+static bool Animation_inRange( const scene::Instance& instance ){
+	if ( g_camwnd == nullptr )
+		return true;
+	const AABB& box = instance.worldAABB();
+	const Vector3& eye = Camera_getOrigin( *g_camwnd );
+	float d2 = 0; // the camera to the model's box
+	for ( int i = 0; i < 3; ++i )
+		if ( const float d = std::fabs( eye[i] - box.origin[i] ) - box.extents[i]; d > 0 )
+			d2 += d * d;
+	const float range = g_animationRange * g_animationScale;
+	return d2 <= range * range;
+}
+static void AnimateModels_update(){
+	static QTimer* timer = nullptr;
+	static QElapsedTimer clock;
+	if ( timer == nullptr ) {
+		timer = new QTimer( MainFrame_getWindow() );
+		QObject::connect( timer, &QTimer::timeout, []{
+			static std::size_t playing = 0;
+			// the selected entities' models always play; nothing selected and nothing playing: skip the scene walk
+			if ( !g_animateModels && playing == 0 && GlobalSelectionSystem().countSelected() == 0 )
+				return;
+			QElapsedTimer tick;
+			tick.start();
+			const std::size_t was = std::exchange( playing, Scene_animateModels( clock.elapsed() / 1000.f ) );
+			g_animationTickMs = tick.nsecsElapsed() / 1e6f;
+			if ( g_camwnd != nullptr && ( playing != 0 || was != 0 ) ) // nothing selected: no redraw
+				CamWnd_Update( *g_camwnd );
+		} );
+	}
+	g_animate_models_item.update();
+	if ( !timer->isActive() ) { // always on: the selected models play
+		clock.start();
+		timer->start( 40 );
+	}
+	if ( !g_animateModels ) {
+		Scene_animateModels( -1 ); // unselected ones stop at once
+		UpdateAllWindows();
+	}
+}
+void AnimateModelsToggle(){
+	g_animateModels ^= 1;
+	AnimateModels_update();
+}
+
+// scripted_sequence: its actor (m_iszEntity, a targetname or classname) waits in m_iszIdle's first frame when the script
+// has "Start on Spawn" (16); while the script is selected the actor plays m_iszIdle, m_iszEntry then m_iszPlay, looping
+// ponytail: exact names only (no '*' wildcards); the actor animates in place, it does not walk to the script
+static bool Scene_scriptedSequences( float time ){	///< returns whether a selected script is playing
+	struct Script { std::string idle, entry, play; bool spawn, selected; };
+	std::multimap<std::string, Script> scripts;
+	const auto lower = []( std::string text ){ for ( char& c : text ) c = std::tolower( static_cast<unsigned char>( c ) ); return text; };
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		const Entity* entity = Node_getEntity( instance.path().top() );
+		if ( entity == nullptr || !string_equal_nocase( entity->getClassName(), "scripted_sequence" ) || string_empty( entity->getKeyValue( "m_iszEntity" ) ) )
+			return;
+		const bool spawn = ( atoi( entity->getKeyValue( "spawnflags" ) ) & 16 ) != 0, selected = Instance_isSelected( instance );
+		if ( spawn || selected )
+			scripts.emplace( lower( entity->getKeyValue( "m_iszEntity" ) ),
+			                 Script{ entity->getKeyValue( "m_iszIdle" ), entity->getKeyValue( "m_iszEntry" ), entity->getKeyValue( "m_iszPlay" ), spawn, selected } );
+	} );
+
+	static std::map<ModelAnimated*, std::pair<int, float>> posed; // what this pass set, so others' previews are left alone
+	bool playing = false;
+	class Walker : public scene::Graph::Walker
+	{
+	public:
+		const std::function<void( ModelAnimated&, const Entity& )> f;
+		Walker( std::function<void( ModelAnimated&, const Entity& )> f ) : f( std::move( f ) ){}
+		bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+			if ( ModelAnimated* animated = InstanceTypeCast<ModelAnimated>::cast( instance ); animated != nullptr && path.size() > 2 )
+				if ( const Entity* entity = Node_getEntity( path.parent() ) )
+					f( *animated, *entity );
+			return true;
+		}
+	};
+	GlobalSceneGraph().traverse( Walker( [&]( ModelAnimated& model, const Entity& entity ){
+		const Script* script = nullptr;
+		for ( const char* key : { entity.getKeyValue( "targetname" ), entity.getClassName() } )
+			if ( !string_empty( key ) )
+				for ( auto [ i, end ] = scripts.equal_range( lower( key ) ); i != end; ++i )
+					if ( script == nullptr || ( i->second.selected && !script->selected ) )
+						script = &i->second;
+
+		std::pair<int, float> pose( -1, 0.f );
+		if ( script != nullptr ) {
+			const auto names = model.sequences();
+			const auto index = [&]( const std::string& name ){
+				for ( std::size_t i = 0; i < names.size(); ++i )
+					if ( !name.empty() && string_equal_nocase( names[i].c_str(), name.c_str() ) )
+						return int( i );
+				return -1;
+			};
+			if ( script->selected ) {
+				std::vector<std::pair<int, float>> chain; // sequence, duration
+				for ( const std::string* name : { &script->idle, &script->entry, &script->play } )
+					if ( const int i = index( *name ); i >= 0 && model.sequenceDuration( i ) > 0 )
+						chain.emplace_back( i, model.sequenceDuration( i ) );
+				float total = 0;
+				for ( const auto& [ i, d ] : chain )
+					total += d;
+				if ( total > 0 ) {
+					float t = std::fmod( time, total );
+					for ( const auto& [ i, d ] : chain ) {
+						if ( t <= d ) {
+							pose = { i, t };
+							break;
+						}
+						t -= d;
+					}
+					playing = true;
+				}
+			}
+			else
+				pose = { index( script->idle ), 0.f };
+		}
+
+		if ( const auto it = posed.find( &model ); pose.first < 0 ) {
+			if ( it != posed.end() ) {
+				model.setPreviewPose( -1, 0 );
+				posed.erase( it );
+			}
+		}
+		else if ( it == posed.end() || it->second != pose ) {
+			model.setPreviewPose( pose.first, pose.second );
+			posed[&model] = pose;
+		}
+	} ) );
+	return playing;
+}
+
+static void ScriptedSequences_update(){
+	static QTimer* timer = nullptr;
+	static QElapsedTimer clock;
+	static bool queued = false;
+	if ( timer == nullptr ) {
+		timer = new QTimer( MainFrame_getWindow() );
+		QObject::connect( timer, &QTimer::timeout, []{
+			if ( !Scene_scriptedSequences( clock.elapsed() / 1000.f ) )
+				timer->stop();
+			UpdateAllWindows();
+		} );
+	}
+	if ( std::exchange( queued, true ) )
+		return;
+	QTimer::singleShot( 0, []{ // once per burst of scene/selection changes
+		queued = false;
+		if ( Scene_scriptedSequences( timer->isActive() ? clock.elapsed() / 1000.f : 0 ) ) {
+			if ( !timer->isActive() ) {
+				clock.start();
+				timer->start( 40 );
+			}
+		}
+		else
+			timer->stop();
+		UpdateAllWindows();
+	} );
+}
+static void ScriptedSequences_selectionChanged( const Selectable& ){
+	static const bool started = ( AnimateModels_update(), true ); // starts the selected models' playback timer, once
+	(void)started;
+	ScriptedSequences_update();
+	void ChoreoScenes_selectionChanged(); // choreowindow.cpp
+	ChoreoScenes_selectionChanged();
+}
+ToggleItem g_render_skybox_item{ BoolExportCaller( g_camwindow_globals_private.m_bRenderSkybox ) };
+static void RenderSkybox_set( bool value ){
+	g_camwindow_globals_private.m_bRenderSkybox = value;
+	g_render_skybox_item.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void ShowFps_set( bool value ){
+	g_camwindow_globals_private.m_bShowFps = value;
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void RenderSkyboxToggle(){
+	RenderSkybox_set( !g_camwindow_globals_private.m_bRenderSkybox );
+}
+ToggleItem g_render_fog_item{ BoolExportCaller( g_camwindow_globals_private.m_bRenderFog ) };
+static void RenderFog_set( bool value ){
+	g_camwindow_globals_private.m_bRenderFog = value;
+	g_render_fog_item.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void RenderFogToggle(){
+	RenderFog_set( !g_camwindow_globals_private.m_bRenderFog );
+}
+bool g_renderMaterials = false; // renderstate.cpp: every moving material (scrolling, animated, conveyors) plays, not only selected
+ToggleItem g_render_materials_item{ BoolExportCaller( g_renderMaterials ) };
+static void RenderMaterials_set( bool value ){
+	g_renderMaterials = value;
+	g_render_materials_item.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void RenderMaterialsToggle(){
+	RenderMaterials_set( !g_renderMaterials );
+}
+bool g_renderWater = false; // renderstate.cpp: every water surface drawn as in game (refraction, fog, sky), not only selected or in Game View
+ToggleItem g_render_water_item{ BoolExportCaller( g_renderWater ) };
+static void RenderWater_set( bool value ){
+	g_renderWater = value;
+	g_render_water_item.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void RenderWaterToggle(){
+	RenderWater_set( !g_renderWater );
+}
+// the env_fog_controller the game fogs the map with: an enabled one, the master (spawnflags 1) first
+// Render Light: the map's lights as vrad reads them (utils/vrad/lightmap.cpp ParseLightGeneric, ParseLightSpot,
+// SetLightFalloffParams; public/map_utils.cpp SetupLightNormalFromProps), gathered again when the scene changes
+#include "lightpreview.h"
+bool g_renderLight = false;
+int g_lightRange = 4096; // Render Light: only the lights within this of the camera
+ToggleItem g_render_light_item{ BoolExportCaller( g_renderLight ) };
+static void RenderLight_set( bool value ){
+	g_renderLight = value;
+	g_render_light_item.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void RenderLightToggle(){
+	RenderLight_set( !g_renderLight );
+}
+static Vector3 Light_colour( const char* value, Vector3 fallback ){ // "r g b [brightness]" -> linear, brightness / 255
+	float c[4] = { 0, 0, 0, 0 };
+	const int n = std::sscanf( value, "%f %f %f %f", &c[0], &c[1], &c[2], &c[3] );
+	if ( n < 1 )
+		return fallback;
+	if ( n < 3 )
+		c[1] = c[2] = c[0];
+	Vector3 linear( std::pow( c[0] / 255.f, 2.2f ), std::pow( c[1] / 255.f, 2.2f ), std::pow( c[2] / 255.f, 2.2f ) );
+	return n == 4 ? linear * ( c[3] / 255.f ) : linear;
+}
+static Vector3 Light_direction( Entity& entity ){
+	Vector3 angles( 0, 0, 0 );
+	string_parse_vector3( entity.getKeyValue( "angles" ), angles );
+	float angle = string_read_float( entity.getKeyValue( "angle" ) ), pitch = string_read_float( entity.getKeyValue( "pitch" ) );
+	if ( angle == -1 )
+		return Vector3( 0, 0, 1 );
+	if ( angle == -2 )
+		return Vector3( 0, 0, -1 );
+	if ( angle == 0 )
+		angle = angles[1];
+	if ( pitch == 0 )
+		pitch = angles[0];
+	const float y = degrees_to_radians( angle ), p = degrees_to_radians( pitch );
+	return Vector3( std::cos( y ) * std::cos( p ), std::sin( y ) * std::cos( p ), std::sin( p ) );
+}
+static void Lights_gather( std::vector<PreviewLight>& lights, LightPreview& sky ){
+	lights.clear();
+	sky.sunColour = sky.ambient = Vector3( 0, 0, 0 );
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		Entity* entity = Node_getEntity( instance.path().top() );
+		if ( entity == nullptr )
+			return;
+		const char* classname = entity->getClassName();
+		const bool spot = string_equal( classname, "light_spot" );
+		if ( string_equal( classname, "light_environment" ) ) {
+			sky.sunDirection = Light_direction( *entity );
+			sky.sunColour = Light_colour( entity->getKeyValue( "_light" ), Vector3( 0, 0, 0 ) );
+			sky.ambient = Light_colour( entity->getKeyValue( "_ambient" ), sky.sunColour * 0.5f );
+			return;
+		}
+		if ( ( !spot && !string_equal( classname, "light" ) ) || ( atoi( entity->getKeyValue( "spawnflags" ) ) & 1 ) != 0 ) // 1: initially dark
+			return;
+		PreviewLight l;
+		string_parse_vector3( entity->getKeyValue( "origin" ), l.origin );
+		l.colour = Light_colour( entity->getKeyValue( "_light" ), Vector3( 1, 1, 1 ) );
+		if ( const float d50 = string_read_float( entity->getKeyValue( "_fifty_percent_distance" ) ); d50 > 0 ) {
+			// 1 / f: f( 0 ) = 1, f( d50 ) = 2, f( d0 ) = 256 (vrad's SolveInverseQuadraticMonotonic, without its monotonic fix)
+			float d0 = string_read_float( entity->getKeyValue( "_zero_percent_distance" ) );
+			if ( d0 < d50 )
+				d0 = 2 * d50;
+			const float det = d50 * d0 * d0 - d0 * d50 * d50;
+			l.constant = 1;
+			l.quadratic = ( d50 * 255 - d0 * 1 ) / det;
+			l.linear = ( 1 - l.quadratic * d50 * d50 ) / d50;
+		}
+		else {
+			l.constant = std::max( string_read_float( entity->getKeyValue( "_constant_attn" ) ), 0.f );
+			l.linear = std::max( string_read_float( entity->getKeyValue( "_linear_attn" ) ), 0.f );
+			l.quadratic = std::max( string_read_float( entity->getKeyValue( "_quadratic_attn" ) ), 0.f );
+			if ( l.constant + l.linear + l.quadratic < 1e-4f )
+				l.constant = 1;
+			l.colour *= l.constant + 100 * l.linear + 100 * 100 * l.quadratic; // as bright at 100 units whatever the falloff
+			l.radius = string_read_float( entity->getKeyValue( "_distance" ) );
+		}
+		if ( spot ) {
+			float inner = string_read_float( entity->getKeyValue( "_inner_cone" ) ), outer = string_read_float( entity->getKeyValue( "_cone" ) );
+			if ( inner == 0 )
+				inner = 10;
+			if ( outer < inner )
+				outer = inner;
+			if ( !( inner == 180 && outer == 180 ) ) {
+				l.direction = Light_direction( *entity );
+				l.inner = std::cos( degrees_to_radians( std::min( inner, 90.f ) ) );
+				l.outer = std::cos( degrees_to_radians( std::min( outer, 90.f ) ) );
+				l.exponent = string_read_float( entity->getKeyValue( "_exponent" ) );
+			}
+		}
+		lights.push_back( l );
+	} );
+}
+static bool g_lightsDirty = true, g_shadowsDirty = true;
+static void Lights_changed(){
+	g_lightsDirty = g_shadowsDirty = true;
+}
+// Render Light's sun shadows (needs Render Light on)
+bool g_renderShadows = false;
+ToggleItem g_render_shadows_item{ BoolExportCaller( g_renderShadows ) };
+static void RenderLight_set( bool value );
+static void RenderShadows_set( bool value ){
+	g_renderShadows = value;
+	g_shadowsDirty = true;
+	g_render_shadows_item.update();
+	if ( value && !g_renderLight )
+		RenderLight_set( true ); // shadows are of Render Light's sun
+	else if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void RenderShadowsToggle(){
+	RenderShadows_set( !g_renderShadows );
+}
+// what casts the sun's shadow in vrad: the world's and func_detail's brushes (displacements on them too), brush entities
+// with vrad_brush_cast_shadows, prop_static models without disableshadows; the shadow pass (renderstate.cpp) then drops
+// tools, translucent and sky surfaces
+class ShadowCasters : public scene::Graph::Walker
+{
+	Renderer& m_renderer;
+	const VolumeTest& m_volume;
+public:
+	ShadowCasters( Renderer& renderer, const VolumeTest& volume ) : m_renderer( renderer ), m_volume( volume ){
+	}
+	bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+		if ( !path.top().get().visible() )
+			return false;
+		if ( const Entity* entity = Node_getEntity( path.top() ) ) {
+			const char* name = entity->getClassName();
+			return string_equal( name, "worldspawn" ) || string_equal( name, "func_detail" )
+			    || string_equal( entity->getKeyValue( "vrad_brush_cast_shadows" ), "1" )
+			    || ( string_equal( name, "prop_static" ) && !string_equal( entity->getKeyValue( "disableshadows" ), "1" ) );
+		}
+		m_renderer.PushState();
+		if ( Renderable* renderable = Instance_getRenderable( instance ) )
+			renderable->renderSolid( m_renderer, m_volume );
+		m_renderer.PopState();
+		return true;
+	}
+};
+// the sun's shadow map: a square around the camera ( Render light range ) seen from the sun, drawn again only when the
+// scene changes, the sun turns or the camera leaves the middle of it
+// ponytail: models' animation doesn't move their shadow; a fixed 4096 map (2 units a texel at the default range)
+static void Shadows_prepare( const Vector3& viewer, Shader* select0, int width, int height ){
+	LightPreview& lp = g_lightPreview;
+	static bool valid = false;
+	static Vector3 center( 1e9f, 1e9f, 1e9f ), sun( 0, 0, 0 );
+	static float range = 0;
+	if ( !g_renderShadows || vector3_length_squared( lp.sunColour ) == 0 ) {
+		lp.shadows = false;
+		return;
+	}
+	const int size = 4096;
+	const float R = std::max( float( g_lightRange ), 1024.f ), far = 4 * R; // depth clamp keeps the casters beyond it
+	const Vector3 d = vector3_normalised( lp.sunDirection );
+	Vector3 off = viewer - center;
+	off -= d * vector3_dot( off, d );
+	if ( g_shadowsDirty || !vector3_equal_epsilon( sun, d, 1e-4f ) || range != R || vector3_length( off ) > R / 4 ) {
+		g_shadowsDirty = false;
+		sun = d;
+		range = R;
+		center = Vector3( std::round( viewer.x() / 256 ) * 256, std::round( viewer.y() / 256 ) * 256, std::round( viewer.z() / 256 ) * 256 );
+		// looking along the sun's rays from far behind the square's middle
+		const Vector3 r = vector3_normalised( vector3_cross( d, std::fabs( d.z() ) < 0.99f ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 ) ) );
+		const Vector3 u = vector3_cross( r, d );
+		const Vector3 eye = center - d * ( far / 2 );
+		const Matrix4 modelview( r.x(), u.x(), -d.x(), 0,
+		                         r.y(), u.y(), -d.y(), 0,
+		                         r.z(), u.z(), -d.z(), 0,
+		                         -vector3_dot( r, eye ), -vector3_dot( u, eye ), vector3_dot( d, eye ), 1 );
+		const Matrix4 projection( 1 / R, 0, 0, 0, 0, 1 / R, 0, 0, 0, 0, -2 / far, 0, 0, 0, -1, 1 );
+		lp.sunViewProj = matrix4_multiplied_by_matrix4( projection, modelview );
+		lp.shadowTexel = 1.f / size;
+		lp.shadowBias = ( 2 * R / size ) / far; // a texel's worth of depth
+		lp.shadowNormal = 1.5f * ( 2 * R / size );
+		valid = LightShadow_begin( size );
+		if ( valid ) {
+			View view( true );
+			view.Construct( projection, modelview, size, size );
+			CamRenderer renderer( RENDER_DEPTHTEST | RENDER_DEPTHWRITE | RENDER_FILL | RENDER_TEXTURE | RENDER_ALPHATEST, 0, 0, select0, 0, 0, center );
+			GlobalSceneGraph().traverse( ShadowCasters( renderer, view ) );
+			renderer.render( modelview, projection );
+			LightShadow_end();
+			gl().glViewport( 0, 0, width, height );
+		}
+	}
+	lp.shadows = valid;
+}
+// before the camera draws: the lights nearest to it, as many as the budget (Lights_adapt) allows
+static void Lights_prepare( const Vector3& viewer ){
+	static std::vector<PreviewLight> all;
+	static const bool hooked = ( AddSceneChangeCallback( FreeCaller<void(), Lights_changed>() ), true );
+	(void)hooked;
+	if ( g_lightsDirty ) {
+		Lights_gather( all, g_lightPreview );
+		g_lightsDirty = false;
+	}
+	g_lightPreview.lights.clear();
+	const float range2 = float( g_lightRange ) * g_lightRange;
+	for ( const PreviewLight& l : all )
+		if ( vector3_length_squared( l.origin - viewer ) <= range2 )
+			g_lightPreview.lights.push_back( l );
+	g_lightPreview.total = all.size();
+	const std::size_t keep = std::min( g_lightPreview.budget, LightPreview::max );
+	if ( g_lightPreview.lights.size() > keep ) {
+		std::partial_sort( g_lightPreview.lights.begin(), g_lightPreview.lights.begin() + keep, g_lightPreview.lights.end(),
+		                   [&]( const PreviewLight& a, const PreviewLight& b ){
+		                       return vector3_length_squared( a.origin - viewer ) < vector3_length_squared( b.origin - viewer ); } );
+		g_lightPreview.lights.resize( keep );
+	}
+}
+// after a frame with Render Light: below 30 FPS light fewer (the nearest) lights, back up while it runs well under it
+// ponytail: fixed 30 FPS target and a 4-light floor; a Preferences value if it needs tuning per machine
+static void Lights_adapt( float frameMs ){
+	std::size_t& budget = g_lightPreview.budget;
+	if ( frameMs > 1000.f / 30 && budget > 4 )
+		budget = std::max<std::size_t>( 4, budget * 3 / 4 );
+	else if ( frameMs < 1000.f / 50 && budget < LightPreview::max )
+		budget = std::min( budget + 2, LightPreview::max );
+}
+
+static Entity* Map_fogController(){
+	class Find : public scene::Graph::Walker
+	{
+	public:
+		mutable Entity* found = nullptr;
+		mutable bool master = false;
+		bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+			if ( path.size() == 2 ) { // the map's entities, not their brushes
+				if ( Entity* entity = Node_getEntity( path.top() ); entity != nullptr && !master
+				  && string_equal( entity->getClassName(), "env_fog_controller" ) && !string_equal( entity->getKeyValue( "fogenable" ), "0" ) ) {
+					const bool isMaster = ( atoi( entity->getKeyValue( "spawnflags" ) ) & 1 ) != 0;
+					if ( found == nullptr || isMaster ) {
+						found = entity;
+						master = isMaster;
+					}
+				}
+				return false;
+			}
+			return true;
+		}
+	} find;
+	GlobalSceneGraph().traverse( find );
+	return find.found;
+}
+void fieldOfViewImport( float value );
+// View > Camera > Field of View...: the 3D view's horizontal angle, as the preference sets it
+static void Camera_fieldOfViewDialog(){
+	bool ok = false;
+	const int value = QInputDialog::getInt( MainFrame_getWindow(), "Field of View", "3D view horizontal field of view (degrees):",
+	                                        int( camera_t::fieldOfView ), 30, 170, 5, &ok );
+	if ( ok ) {
+		fieldOfViewImport( value );
+		if ( g_camwnd != nullptr )
+			CamWnd_Update( *g_camwnd );
+	}
+}
+extern ToggleItem g_show_workzone3d;
+// the red/white lines from the selection along the axes ("3D workzone")
+static void ShowWorkzone3d_set( bool value ){
+	g_camwindow_globals_private.m_bShowWorkzone = value;
+	g_show_workzone3d.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void AnimateModels_set( bool value ){
+	g_animateModels = value;
+	AnimateModels_update();
+}
 void ShowStatsToggle(){
 	g_camwindow_globals.m_showStats ^= 1;
 	g_show_stats.update();
@@ -1942,6 +2682,48 @@ void CamWnd::Cam_Draw(){
 	Vector3 clearColour( 0, 0, 0 );
 	if ( m_Camera.draw_mode != cd_lighting ) {
 		clearColour = g_camwindow_globals.color_cameraback;
+	}
+
+	// the sky the toolsskybox faces show follows worldspawn's skyname
+	{
+		static CopiedString drawnSky;
+		const char* sky = "";
+		if ( g_camwindow_globals_private.m_bRenderSkybox )
+			if ( scene::Node* world = Map_GetWorldspawn( g_map ) )
+				if ( Entity* entity = Node_getEntity( *world ) )
+					sky = entity->getKeyValue( "skyname" );
+		if ( !string_equal( sky, drawnSky.c_str() ) ) {
+			drawnSky = sky;
+			GlobalShaderSystem().setSourceSky( sky );
+			ShaderCache_refreshSky();
+		}
+	}
+	// a selected env_fog_controller's fog over the 3D view, else with View > Camera > Render Fog the map's
+	bool fog = false;
+	Vector3 fogColour( 0, 0, 0 );
+	float fogStart = 0, fogEnd = 0, fogDensity = 1, fogFarZ = 0;
+	Entity* fogEntity = nullptr;
+	if ( m_Camera.draw_mode != cd_wire ) {
+		if ( GlobalSelectionSystem().countSelected() != 0 )
+			if ( Entity* entity = Node_getEntity( GlobalSelectionSystem().ultimateSelected().path().top() ) )
+				if ( string_equal( entity->getClassName(), "env_fog_controller" ) )
+					fogEntity = entity;
+		if ( fogEntity == nullptr && g_camwindow_globals_private.m_bRenderFog )
+			fogEntity = Map_fogController();
+	}
+	if ( Entity* entity = fogEntity ) {
+		fog = true;
+		Vector3 colour( 255, 255, 255 );
+		string_parse_vector3( entity->getKeyValue( "fogcolor" ), colour );
+		fogColour = colour / 255.f;
+		string_parse_float( entity->getKeyValue( "fogstart" ), fogStart );
+		string_parse_float( entity->getKeyValue( "fogend" ), fogEnd );
+		// as the game's fog: linear from fogstart to fogend, no denser than fogmaxdensity, everything past farz (> 0) gone
+		// into the fog colour (renderstate.cpp's fog pass); BMS has no height fog
+		string_parse_float( entity->getKeyValue( "fogmaxdensity" ), fogDensity );
+		fogDensity = std::clamp( fogDensity, 0.f, 1.f );
+		string_parse_float( entity->getKeyValue( "farz" ), fogFarZ );
+		clearColour = fogColour;
 	}
 
 	gl().glClearColor( clearColour[0], clearColour[1], clearColour[2], 0 );
@@ -2032,12 +2814,26 @@ void CamWnd::Cam_Draw(){
 		globalstate |= RENDER_LINESTIPPLE | RENDER_POLYGONSTIPPLE;
 //	}
 
+	// Render Light: its lights, and the sun's shadow map drawn before the camera's renderables are gathered
+	if ( g_renderLight ) {
+		Lights_prepare( m_Camera.origin );
+		if ( m_Camera.draw_mode != cd_wire && m_Camera.draw_mode != cd_solid )
+			Shadows_prepare( m_Camera.origin, m_state_select0, m_Camera.width, m_Camera.height );
+		else
+			g_lightPreview.shadows = false;
+		gl().glMatrixMode( GL_PROJECTION );
+		gl().glLoadMatrixf( reinterpret_cast<const float*>( &m_Camera.projection ) );
+		gl().glMatrixMode( GL_MODELVIEW );
+		gl().glLoadMatrixf( reinterpret_cast<const float*>( &m_Camera.modelview ) );
+	}
+
 	{
 		CamRenderer renderer( globalstate,
 		                      g_camwindow_globals_private.m_bFaceWire ? m_state_facewire : 0,
 		                      m_Camera.draw_mode == cd_texture_plus_wire ? m_state_wire : 0,
 		                      m_state_select0,
 		                      g_camwindow_globals_private.m_bFaceFill ? m_state_select1 : 0,
+		                      g_camwindow_globals_private.m_bOutlineModels ? m_state_outline : 0,
 		                      m_view.getViewer() );
 
 		Scene_Render( renderer, m_view );
@@ -2050,7 +2846,11 @@ void CamWnd::Cam_Draw(){
 			m_draw_size.render( renderer, m_state_text, m_view );
 		}
 
+		ShaderCache_setFog( fog, fogColour, fogStart, fogEnd, fogDensity, std::max( fogFarZ, 0.f ) );
+		g_lightPreview.on = g_renderLight;
 		renderer.render( m_Camera.modelview, m_Camera.projection );
+		g_lightPreview.on = false;
+		ShaderCache_setFog( false );
 	}
 
 	// prepare for 2d stuff
@@ -2110,18 +2910,84 @@ void CamWnd::Cam_Draw(){
 		GlobalOpenGL().drawString( Cull_GetStats() );
 	}
 
+	if ( g_camwindow_globals_private.m_bShowFps ) {
+		// the view redraws on change only, so frames per second would read 0 while idle: show what a frame costs instead
+		extern QElapsedTimer g_camFrame;
+		gl().glFinish(); // count the GPU's part too, not only issuing the commands
+		static float smoothed = 0;
+		const float frameMs = g_camFrame.isValid() ? g_camFrame.nsecsElapsed() / 1e6f : 0;
+		// the last 30 seconds' frames (drawn ones: the view redraws on change only) for their average, min and max
+		static QElapsedTimer clock;
+		static std::deque<std::pair<qint64, float>> recent;
+		if ( !clock.isValid() )
+			clock.start();
+		const qint64 now = clock.elapsed();
+		if ( frameMs > 0 && frameMs < 500 ) { // a stall (textures and models loading on the first frames) is not the drawing's cost
+			smoothed = smoothed == 0 ? frameMs : smoothed * 0.8f + frameMs * 0.2f;
+			recent.emplace_back( now, std::max( frameMs, 0.1f ) );
+		}
+		while ( !recent.empty() && now - recent.front().first > 30000 )
+			recent.pop_front();
+		float sum = 0, lo = 1e9f, hi = 0; // frame times: the slowest frame is the min FPS
+		for ( const auto& [ t, f ] : recent ) {
+			sum += f;
+			lo = std::min( lo, f );
+			hi = std::max( hi, f );
+		}
+		const float ms = std::max( smoothed, 0.1f );
+		auto text = recent.empty()
+		            ? StringStream<160>( int( 1000 / ms ), " FPS  ", FloatFormat( ms, 0, 1 ), " ms" )
+		            : StringStream<160>( int( 1000 / ms ), " FPS  ", FloatFormat( ms, 0, 1 ), " ms   30s: avg ",
+		                                 int( 1000 * recent.size() / sum ), "  min ", int( 1000 / hi ), "  max ", int( 1000 / lo ) );
+		if ( g_renderLight )
+			text << "   lights " << Unsigned( g_lightPreview.lights.size() ) << "/" << Unsigned( g_lightPreview.total );
+		// ponytail: width guessed from the font height (no measuring call in GLFont)
+		const float x = m_Camera.width - string_length( text.c_str() ) * GlobalOpenGL().m_font->getPixelHeight() * 0.42f - 8;
+		const float y = GlobalOpenGL().m_font->getPixelAscent() + 6;
+		gl().glColor3f( 0, 0, 0 );
+		gl().glRasterPos3f( x + 1, y + 1, 0 );
+		GlobalOpenGL().drawString( text.c_str() );
+		gl().glColor3f( 0.89f, 0.69f, 0.17f );
+		gl().glRasterPos3f( x, y, 0 );
+		GlobalOpenGL().drawString( text.c_str() );
+	}
+
 	// bind back to the default texture so that we don't have problems
 	// elsewhere using/modifying texture maps between contexts
 	gl().glBindTexture( GL_TEXTURE_2D, 0 );
 }
 
+QElapsedTimer g_camFrame; // started before each frame; the FPS overlay reads it at the frame's end
 void CamWnd::draw(){
 	m_drawing = true;
+	// selected env_steam / env_beam effects move: redraw while the entity module says they play
+	static QTimer* effectsTimer = nullptr;
+	if ( effectsTimer == nullptr ) {
+		effectsTimer = new QTimer( MainFrame_getWindow() );
+		QObject::connect( effectsTimer, &QTimer::timeout, []{
+			extern bool g_texturesAnimated;
+			// moving materials (water, conveyors) play with Animate Models on, else on the selected brushes and models only:
+			// the last render drew one playing
+			if ( g_camwnd != nullptr && ( GlobalEntityCreator().effectsPlaying() || g_texturesAnimated ) )
+				CamWnd_Update( *g_camwnd );
+		} );
+		effectsTimer->start( 40 );
+	}
 
 	//globalOutputStream() << "draw...\n";
 	GlobalOpenGL_debugAssertNoErrors();
+	g_camFrame.start();
 	Cam_Draw();
 	GlobalOpenGL_debugAssertNoErrors();
+	if ( g_renderLight || g_animateModels ) {
+		gl().glFinish();
+		if ( const float ms = g_camFrame.nsecsElapsed() / 1e6f; ms < 500 ) { // not a loading stall
+			if ( g_renderLight )
+				Lights_adapt( ms );
+			if ( g_animateModels )
+				Animation_adapt( ms );
+		}
+	}
 
 	m_drawing = false;
 }
@@ -2215,26 +3081,26 @@ void Camera_ChangeFloorDown(){
 	camwnd.Cam_ChangeFloor( false );
 }
 
-void Camera_CubeIn(){
-	CamWnd& camwnd = *g_camwnd;
-	g_camwindow_globals.m_nCubicScale--;
-	if ( g_camwindow_globals.m_nCubicScale < 1 ) {
-		g_camwindow_globals.m_nCubicScale = 1;
+static QPointer<QSlider> g_farClipSlider; // the Preferences slider, kept in step with Ctrl+[ / Ctrl+]
+static void Camera_setCubicScale( int scale ){
+	g_camwindow_globals.m_nCubicScale = std::clamp( scale, 1, 23 );
+	if ( g_farClipSlider ) {
+		const QSignalBlocker blocker( g_farClipSlider );
+		g_farClipSlider->setValue( g_camwindow_globals.m_nCubicScale );
 	}
-	Camera_updateProjection( camwnd.getCamera() );
-	CamWnd_Update( camwnd );
+	if ( g_camwnd != nullptr ) {
+		Camera_updateProjection( g_camwnd->getCamera() );
+		CamWnd_Update( *g_camwnd );
+	}
 	GridStatus_changed();
 }
 
+void Camera_CubeIn(){
+	Camera_setCubicScale( g_camwindow_globals.m_nCubicScale - 1 );
+}
+
 void Camera_CubeOut(){
-	CamWnd& camwnd = *g_camwnd;
-	g_camwindow_globals.m_nCubicScale++;
-	if ( g_camwindow_globals.m_nCubicScale > 23 ) {
-		g_camwindow_globals.m_nCubicScale = 23;
-	}
-	Camera_updateProjection( camwnd.getCamera() );
-	CamWnd_Update( camwnd );
-	GridStatus_changed();
+	Camera_setCubicScale( g_camwindow_globals.m_nCubicScale + 1 );
 }
 
 bool Camera_GetFarClip(){
@@ -2420,6 +3286,11 @@ void Camera_constructPreferences( PreferencesPage& page ){
 	page.appendSpinner( "Strafe Speed", g_camwindow_globals_private.m_strafeSpeed, 0.1, 10 );
 	page.appendSpinner( "Mouse Sensitivity", g_camwindow_globals_private.m_angleSpeed, 0.1, 30 );
 	page.appendCheckBox( "", "Invert mouse vertical axis", g_camwindow_globals_private.m_bCamInverseMouse );
+	page.appendCheckBox( "", "Q3Radiant controls (hold the right button to drive; A/Z look up/down, D/C move up/down,\n"
+	                         ", and . strafe; Space clones a grid step right and down)",
+	                     FreeCaller<void(bool), CamWnd_Q3_Import>(), BoolExportCaller( g_camwindow_globals_private.m_bQ3Mouse ) );
+	page.appendSpinner( "Q3Radiant move speed (units/s)", g_camwindow_globals_private.m_q3MoveSpeed, 10, 9999 );
+	page.appendSpinner( "Q3Radiant turn speed (degrees/s)", g_camwindow_globals_private.m_q3TurnSpeed, 5, 720 );
 	page.appendCheckBox( "", "Zoom to Mouse pointer", g_camwindow_globals_private.m_bZoomToPointer );
 	page.appendCheckBox(
 	    "", "Discrete movement",
@@ -2431,10 +3302,68 @@ void Camera_constructPreferences( PreferencesPage& page ){
 	    FreeCaller<void(bool), Camera_SetFarClip>(),
 	    BoolExportCaller( g_camwindow_globals_private.m_bCubicClipping )
 	);
+	{	// the far-clip distance, live: the camera follows the slider (Ctrl+[ / Ctrl+] step it too)
+		auto *slider = new QSlider( Qt::Orientation::Horizontal );
+		g_farClipSlider = slider;
+		slider->setRange( 1, 23 );
+		slider->setPageStep( 2 );
+		slider->setValue( g_camwindow_globals.m_nCubicScale );
+		auto *label = new QLabel;
+		label->setMinimumWidth( label->fontMetrics().horizontalAdvance( "32768 units" ) );
+		const auto show = [label]( int v ){ label->setText( QString::number( int( std::pow( 2.0, ( v + 7 ) / 2.0 ) ) ) + " units" ); };
+		show( slider->value() );
+		QObject::connect( slider, &QSlider::valueChanged, [show]( int v ){
+			show( v );
+			Camera_setCubicScale( v );
+		} );
+		auto *box = new QHBoxLayout;
+		box->addWidget( slider, 1 );
+		box->addWidget( label );
+		const int row = page.grid()->rowCount();
+		page.grid()->addWidget( new QLabel( "Far-clip distance" ), row, 0 );
+		page.grid()->addLayout( box, row, 1 );
+	}
+	// a range in units on a slider, 64 a step
+	const auto rangeSlider = [&page]( const char* title, int& value, auto changed ){
+		auto *slider = new QSlider( Qt::Orientation::Horizontal );
+		slider->setRange( 1, 256 );
+		slider->setValue( std::clamp( value / 64, 1, 256 ) );
+		auto *label = new QLabel;
+		label->setMinimumWidth( label->fontMetrics().horizontalAdvance( "16384 units" ) );
+		const auto show = [label]( int v ){ label->setText( QString::number( v * 64 ) + " units" ); };
+		show( slider->value() );
+		QObject::connect( slider, &QSlider::valueChanged, [show, &value, changed]( int v ){
+			show( v );
+			value = v * 64;
+			changed();
+		} );
+		auto *box = new QHBoxLayout;
+		box->addWidget( slider, 1 );
+		box->addWidget( label );
+		const int row = page.grid()->rowCount();
+		page.grid()->addWidget( new QLabel( title ), row, 0 );
+		page.grid()->addLayout( box, row, 1 );
+	};
+	rangeSlider( "Render light range", g_lightRange, []{ if ( g_camwnd != nullptr ) CamWnd_Update( *g_camwnd ); } );
+	rangeSlider( "Animation range", g_animationRange, []{ g_animationScale = 1; } );
 	page.appendCheckBox(
 	    "", "Colorize selection",
 	    BoolImportCaller( g_camwindow_globals_private.m_bFaceFill ),
 	    BoolExportCaller( g_camwindow_globals_private.m_bFaceFill )
+	);
+	page.appendCheckBox( "", "Render light (the map's light, light_spot and light_environment)", FreeCaller<void(bool), RenderLight_set>(), BoolExportCaller( g_renderLight ) );
+	page.appendCheckBox( "", "Render shadows (the light_environment sun's, with Render light)", FreeCaller<void(bool), RenderShadows_set>(), BoolExportCaller( g_renderShadows ) );
+	page.appendCheckBox( "", "Render materials (all moving materials play; else selected ones only)", FreeCaller<void(bool), RenderMaterials_set>(), BoolExportCaller( g_renderMaterials ) );
+	page.appendCheckBox( "", "Render water (all water as in game; else selected water or Game View only)", FreeCaller<void(bool), RenderWater_set>(), BoolExportCaller( g_renderWater ) );
+	page.appendCheckBox( "", "Render fog (the map's env_fog_controller)", FreeCaller<void(bool), RenderFog_set>(), BoolExportCaller( g_camwindow_globals_private.m_bRenderFog ) );
+	page.appendCheckBox( "", "Show FPS (top right corner of the camera)", FreeCaller<void(bool), ShowFps_set>(), BoolExportCaller( g_camwindow_globals_private.m_bShowFps ) );
+	page.appendCheckBox( "", "Render skybox (toolsskybox shows the map's skyname)", FreeCaller<void(bool), RenderSkybox_set>(), BoolExportCaller( g_camwindow_globals_private.m_bRenderSkybox ) );
+	page.appendCheckBox( "", "Selection guide lines (red/white lines along the axes)", FreeCaller<void(bool), ShowWorkzone3d_set>(), BoolExportCaller( g_camwindow_globals_private.m_bShowWorkzone ) );
+	page.appendCheckBox( "", "Animate models", FreeCaller<void(bool), AnimateModels_set>(), BoolExportCaller( g_animateModels ) );
+	page.appendCheckBox(
+	    "", "Glow selection (outline selected models)",
+	    BoolImportCaller( g_camwindow_globals_private.m_bOutlineModels ),
+	    BoolExportCaller( g_camwindow_globals_private.m_bOutlineModels )
 	);
 	page.appendCheckBox(
 	    "", "Selected faces wire",
@@ -2506,6 +3435,7 @@ void CamWnd_Construct(){
 	GlobalCommands_insert( "CenterView", makeCallbackF( GlobalCamera_ResetAngles ), QKeySequence( "End" ) );
 	GlobalCommands_insert( "CameraFocusOnSelected", makeCallbackF( GlobalCamera_FocusOnSelected ), QKeySequence( "Tab" ) );
 
+	GlobalToggles_insert( "CameraFarClip", makeCallbackF( Camera_ToggleFarClip ), ToggleItem::AddCallbackCaller( g_getfarclip_item ) );
 	GlobalToggles_insert( "ToggleCubicClip", makeCallbackF( Camera_ToggleFarClip ), ToggleItem::AddCallbackCaller( g_getfarclip_item ), QKeySequence( "Ctrl+\\" ) );
 	GlobalToggles_insert( "ToggleFaceFill", makeCallbackF( Camera_ToggleFaceFill ), ToggleItem::AddCallbackCaller( g_getfacefill_item ) );
 	GlobalCommands_insert( "CubicClipZoomIn", makeCallbackF( Camera_CubeIn ), QKeySequence( "Ctrl+[" ) );
@@ -2556,6 +3486,14 @@ void CamWnd_Construct(){
 	GlobalShortcuts_insert( "CameraFreeFocus", QKeySequence( "Tab" ) );
 
 	GlobalToggles_insert( "ShowStats", makeCallbackF( ShowStatsToggle ), ToggleItem::AddCallbackCaller( g_show_stats ) );
+	GlobalToggles_insert( "AnimateModels", makeCallbackF( AnimateModelsToggle ), ToggleItem::AddCallbackCaller( g_animate_models_item ) );
+	GlobalToggles_insert( "RenderSkybox", makeCallbackF( RenderSkyboxToggle ), ToggleItem::AddCallbackCaller( g_render_skybox_item ) );
+	GlobalToggles_insert( "RenderFog", makeCallbackF( RenderFogToggle ), ToggleItem::AddCallbackCaller( g_render_fog_item ) );
+	GlobalToggles_insert( "RenderLight", makeCallbackF( RenderLightToggle ), ToggleItem::AddCallbackCaller( g_render_light_item ) );
+	GlobalToggles_insert( "RenderShadows", makeCallbackF( RenderShadowsToggle ), ToggleItem::AddCallbackCaller( g_render_shadows_item ) );
+	GlobalToggles_insert( "RenderMaterials", makeCallbackF( RenderMaterialsToggle ), ToggleItem::AddCallbackCaller( g_render_materials_item ) );
+	GlobalToggles_insert( "RenderWater", makeCallbackF( RenderWaterToggle ), ToggleItem::AddCallbackCaller( g_render_water_item ) );
+	GlobalCommands_insert( "CameraFieldOfView", makeCallbackF( Camera_fieldOfViewDialog ) );
 	GlobalToggles_insert( "ShowWorkzone3d", makeCallbackF( ShowWorkzone3dToggle ), ToggleItem::AddCallbackCaller( g_show_workzone3d ) );
 	GlobalToggles_insert( "ShowSize3d", makeCallbackF( ShowSize3dToggle ), ToggleItem::AddCallbackCaller( g_show_size3d ) );
 
@@ -2568,6 +3506,9 @@ void CamWnd_Construct(){
 	GlobalPreferenceSystem().registerPreference( "CamStrafeSpeed", FloatImportStringCaller( g_camwindow_globals_private.m_strafeSpeed ), FloatExportStringCaller( g_camwindow_globals_private.m_strafeSpeed ) );
 	GlobalPreferenceSystem().registerPreference( "Sensitivity", FloatImportStringCaller( g_camwindow_globals_private.m_angleSpeed ), FloatExportStringCaller( g_camwindow_globals_private.m_angleSpeed ) );
 	GlobalPreferenceSystem().registerPreference( "CamInverseMouse", BoolImportStringCaller( g_camwindow_globals_private.m_bCamInverseMouse ), BoolExportStringCaller( g_camwindow_globals_private.m_bCamInverseMouse ) );
+	GlobalPreferenceSystem().registerPreference( "CamQ3MoveSpeed", IntImportStringCaller( g_camwindow_globals_private.m_q3MoveSpeed ), IntExportStringCaller( g_camwindow_globals_private.m_q3MoveSpeed ) );
+	GlobalPreferenceSystem().registerPreference( "CamQ3TurnSpeed", FloatImportStringCaller( g_camwindow_globals_private.m_q3TurnSpeed ), FloatExportStringCaller( g_camwindow_globals_private.m_q3TurnSpeed ) );
+	GlobalPreferenceSystem().registerPreference( "CamQ3Mouse", makeBoolStringImportCallback( FreeCaller<void(bool), CamWnd_Q3_Import>() ), BoolExportStringCaller( g_camwindow_globals_private.m_bQ3Mouse ) );
 	GlobalPreferenceSystem().registerPreference( "CamDiscrete", makeBoolStringImportCallback( CamWndMoveDiscreteImportCaller() ), BoolExportStringCaller( g_camwindow_globals_private.m_bCamDiscrete ) );
 	GlobalPreferenceSystem().registerPreference( "CubicClipping", BoolImportStringCaller( g_camwindow_globals_private.m_bCubicClipping ), BoolExportStringCaller( g_camwindow_globals_private.m_bCubicClipping ) );
 	GlobalPreferenceSystem().registerPreference( "CubicScale", IntImportStringCaller( g_camwindow_globals.m_nCubicScale ), IntExportStringCaller( g_camwindow_globals.m_nCubicScale ) );
@@ -2577,6 +3518,17 @@ void CamWnd_Construct(){
 	GlobalPreferenceSystem().registerPreference( "CameraMSAA", IntImportStringCaller( g_camwindow_globals_private.m_MSAA ), IntExportStringCaller( g_camwindow_globals_private.m_MSAA ) );
 	GlobalPreferenceSystem().registerPreference( "StrafeMode", IntImportStringCaller( g_camwindow_globals_private.m_strafeMode ), IntExportStringCaller( g_camwindow_globals_private.m_strafeMode ) );
 	GlobalPreferenceSystem().registerPreference( "CameraFaceWire", BoolImportStringCaller( g_camwindow_globals_private.m_bFaceWire ), BoolExportStringCaller( g_camwindow_globals_private.m_bFaceWire ) );
+	GlobalPreferenceSystem().registerPreference( "CameraAnimateModels", BoolImportStringCaller( g_animateModels ), BoolExportStringCaller( g_animateModels ) );
+	GlobalPreferenceSystem().registerPreference( "CameraLightRange", IntImportStringCaller( g_lightRange ), IntExportStringCaller( g_lightRange ) );
+	GlobalPreferenceSystem().registerPreference( "CameraAnimationRange", IntImportStringCaller( g_animationRange ), IntExportStringCaller( g_animationRange ) );
+	GlobalPreferenceSystem().registerPreference( "CameraRenderLight", BoolImportStringCaller( g_renderLight ), BoolExportStringCaller( g_renderLight ) );
+	GlobalPreferenceSystem().registerPreference( "CameraRenderShadows", BoolImportStringCaller( g_renderShadows ), BoolExportStringCaller( g_renderShadows ) );
+	GlobalPreferenceSystem().registerPreference( "CameraRenderMaterials", BoolImportStringCaller( g_renderMaterials ), BoolExportStringCaller( g_renderMaterials ) );
+	GlobalPreferenceSystem().registerPreference( "CameraRenderWater", BoolImportStringCaller( g_renderWater ), BoolExportStringCaller( g_renderWater ) );
+	GlobalPreferenceSystem().registerPreference( "CameraRenderFog", BoolImportStringCaller( g_camwindow_globals_private.m_bRenderFog ), BoolExportStringCaller( g_camwindow_globals_private.m_bRenderFog ) );
+	GlobalPreferenceSystem().registerPreference( "CameraShowFps", BoolImportStringCaller( g_camwindow_globals_private.m_bShowFps ), BoolExportStringCaller( g_camwindow_globals_private.m_bShowFps ) );
+	GlobalPreferenceSystem().registerPreference( "CameraRenderSkybox", BoolImportStringCaller( g_camwindow_globals_private.m_bRenderSkybox ), BoolExportStringCaller( g_camwindow_globals_private.m_bRenderSkybox ) );
+	GlobalPreferenceSystem().registerPreference( "CameraOutlineModels", BoolImportStringCaller( g_camwindow_globals_private.m_bOutlineModels ), BoolExportStringCaller( g_camwindow_globals_private.m_bOutlineModels ) );
 	GlobalPreferenceSystem().registerPreference( "CameraFaceFill", BoolImportStringCaller( g_camwindow_globals_private.m_bFaceFill ), BoolExportStringCaller( g_camwindow_globals_private.m_bFaceFill ) );
 	GlobalPreferenceSystem().registerPreference( "3DZoomInToPointer", BoolImportStringCaller( g_camwindow_globals_private.m_bZoomToPointer ), BoolExportStringCaller( g_camwindow_globals_private.m_bZoomToPointer ) );
 	GlobalPreferenceSystem().registerPreference( "fieldOfView", FloatImportStringCaller( camera_t::fieldOfView ), FloatExportStringCaller( camera_t::fieldOfView ) );

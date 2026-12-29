@@ -1090,6 +1090,8 @@ class Light :
 	Doom3LightRadius m_doom3Radius;
 
 	AABB m_aabb_light;
+	RenderableSpriteAABB m_render_sprite{ m_aabb_light };
+	Shader* m_spriteShader = nullptr; // FGD iconsprite()
 
 	RenderLightRadiiWire m_radii_wire;
 	RenderLightRadiiFill m_radii_fill;
@@ -1128,6 +1130,8 @@ class Light :
 	Callback<void()> m_evaluateTransform;
 
 	void construct(){
+		if ( !m_entity.getEntityClass().m_spritepath.empty() )
+			m_spriteShader = GlobalShaderCache().capture( m_entity.getEntityClass().m_spritepath.c_str() );
 		default_rotation( m_rotation );
 		//m_aabb_light.origin = Vector3( 0, 0, 0 );
 		//default_extents( m_aabb_light.extents );
@@ -1167,6 +1171,8 @@ class Light :
 		}
 	}
 	void destroy(){
+		if ( m_spriteShader )
+			GlobalShaderCache().release( m_entity.getEntityClass().m_spritepath.c_str() );
 		if ( g_lightType == LIGHTTYPE_DOOM3 ) {
 			m_traverseObservers.detach( m_funcStaticOrigin );
 			m_traverse.detach( &m_traverseObservers );
@@ -1418,7 +1424,12 @@ public:
 		                   ? m_colour.state()
 		                   : m_entity.getEntityClass().m_state_wire, Renderer::eWireframeOnly );
 		renderer.SetState( m_colour.state(), Renderer::eFullMaterials );
-		renderer.addRenderable( *this, localToWorld );
+		if ( m_spriteShader && renderer.getStyle() == Renderer::eFullMaterials ) {
+			renderer.SetState( m_spriteShader, Renderer::eFullMaterials );
+			renderer.addRenderable( m_render_sprite, localToWorld );
+		}
+		else
+			renderer.addRenderable( *this, localToWorld );
 
 		if( selected ){
 			if ( g_lightType != LIGHTTYPE_DOOM3 ) {
@@ -1462,7 +1473,7 @@ public:
 		}
 
 		if ( m_renderName.excluded_not()
-		  && ( selected || ( g_showNames && ( volume.fill() || aabb_fits_view( m_aabb_light, volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) ) ) ) {
+		  && ( selected || ( entity_namesShown() && ( volume.fill() || aabb_fits_view( m_aabb_light, volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) ) ) ) {
 			m_renderName.render( renderer, volume, localToWorld, selected );
 		}
 	}

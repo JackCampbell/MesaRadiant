@@ -26,6 +26,7 @@
 #include <map>
 #include <set>
 #include <format>
+#include <algorithm>
 
 #include "texwindow.h"
 
@@ -33,6 +34,7 @@
 
 #include "string/string.h"
 #include "eclasslib.h"
+#include "ifilesystem.h"
 #include "os/path.h"
 #include "stream/stringstream.h"
 #include "stringio.h"
@@ -62,6 +64,16 @@ static std::vector<toolpp::FGD::Entity::ClassProperty>::const_iterator findClass
 	return last;
 }
 
+// a key defined again (in a base class and in the class itself): the later definition replaces the earlier one
+static void insertOrReplaceAttribute( EntityClass& entityClass, const char* key, const EntityClassAttribute& attribute ){
+	for ( auto& [ name, existing ] : entityClass.m_attributes )
+		if ( !string_equal( existing.m_type.c_str(), "flag" ) && string_equal_nocase( name.c_str(), key ) ) {
+			existing = attribute;
+			return;
+		}
+	EntityClass_insertAttribute( entityClass, key, attribute );
+}
+
 static void addChoicesToEntity( EntityClass* entityClass, const std::vector<toolpp::FGD::Entity::FieldChoices>& fields ) {
 	for ( const auto& field : fields ) {
 		EntityClassAttribute attribute;
@@ -71,13 +83,14 @@ static void addChoicesToEntity( EntityClass* entityClass, const std::vector<tool
 		std::string listTypeName = std::format("{}_{}", entityClass->name(), field.name);
 		attribute.m_type = listTypeName;
 		ListAttributeType& listType = g_listTypesFGD[listTypeName.c_str()];
+		listType = ListAttributeType(); // a redefinition's choices, not added to the earlier ones
 		for ( const auto& choice : field.choices ) {
 			listType.push_back( choice.displayName.data(), choice.value.data() );
 		}
 
 		attribute.m_value = field.valueDefault;
 		attribute.m_description = field.description;
-		EntityClass_insertAttribute( *entityClass, field.name.data(), attribute );
+		insertOrReplaceAttribute( *entityClass, field.name.data(), attribute );
 	}
 }
 
@@ -114,10 +127,34 @@ static void addFieldsToEntity( EntityClass* entityClass, const std::vector<toolp
 			}
 		} else if ( field.valueType == "color255" || field.valueType == "color") {
 			attribute.m_type = "color";
-		} else if ( field.valueType == "material" || field.valueType == "shader" ) {
+		} else if ( field.valueType == "material" || field.valueType == "shader" || field.valueType == "decal" ) {
 			attribute.m_type = "shader";
-		} else if ( field.valueType == "map" || field.valueType == "instance_file") {
+		} else if ( field.valueType == "sidelist" ) {
+			attribute.m_type = "sidelist";
+		} else if ( field.valueType == "map" ) {
 			attribute.m_type = "map";
+		} else if ( field.valueType == "instance_file" ) {
+			attribute.m_type = "instance_file";
+		} else if ( field.valueType == "string" && string_equal_suffix_nocase( std::string( field.valueDefault ).c_str(), ".vmt" ) ) {
+			attribute.m_type = "shader"; // a material by its default: env_smokestack's SmokeMaterial, env_spritetrail's spritename
+		} else if ( field.valueType == "sound" ) {
+			attribute.m_type = "sound";
+		} else if ( string_equal_nocase( std::string( field.name ).c_str(), "ResponseContext" ) ) {
+			attribute.m_type = "responsecontext"; // key:value pairs for the response rules: a picker of the rules' keys
+		} else if ( field.name == "skyname" ) {
+			attribute.m_type = "skyname"; // worldspawn: a sky from materials/skybox/
+		} else if ( field.valueType == "scene" ) {
+			attribute.m_type = "scene";
+		} else if ( field.valueType == "npcclass" ) {
+			attribute.m_type = "npcclass"; // npc_maker's NPCType: a class from the Entity Classes picker
+		} else if ( field.valueType == "particlesystem" ) {
+			attribute.m_type = "particlesystem";
+		} else if ( field.valueType == "angle" ) {
+			attribute.m_type = "angles"; // Hammer's angle is "pitch yaw roll"
+		} else if ( field.valueType == "target_source" ) {
+			attribute.m_type = "targetname"; // this entity's own name: a button makes one
+		} else if ( field.valueType == "target_destination" || field.valueType == "target_name_or_class" || field.valueType == "filterclass" ) {
+			attribute.m_type = "target"; // another entity's name: completion and a pick button
 		} else {
 			// FIXME: add proper handlers for more Source-specific types in entityinspector.cpp
 			// attribute.m_type = field.valueType;
@@ -125,7 +162,7 @@ static void addFieldsToEntity( EntityClass* entityClass, const std::vector<toolp
 		}
 		attribute.m_value = field.valueDefault;
 		attribute.m_description = field.description;
-		EntityClass_insertAttribute( *entityClass, field.name.data(), attribute );
+		insertOrReplaceAttribute( *entityClass, field.name.data(), attribute );
 	}
 }
 
@@ -138,6 +175,17 @@ static void addFlagsToEntity( EntityClass* entityClass, const std::vector<toolpp
 				continue;
 			}
 			const size_t bit = std::log2( flag.value );
+			if ( flag.enabledByDefault )
+				entityClass->flags[name].defaults |= flag.value;
+			else
+				entityClass->flags[name].defaults &= ~flag.value;
+			if ( const EntityClassAttribute* existing = entityClass->flags[name].flags[bit].attribute ) { // the bit named again: renamed
+				auto *attribute = const_cast<EntityClassAttribute*>( existing );
+				attribute->m_displayName = flag.displayName;
+				attribute->m_description = flag.description;
+				entityClass->flags[name].flags[bit].displayName = flag.displayName;
+				continue;
+			}
 			EntityClassAttribute *attribute = &EntityClass_insertAttribute( *entityClass, name.c_str(), EntityClassAttribute( "flag", name.c_str() ) ).second;
 			attribute->m_displayName = flag.displayName;
 			attribute->m_description = flag.description;
@@ -197,16 +245,80 @@ static void addSizeToEntity( EntityClass* entityClass, const toolpp::FGD::Entity
 	}
 }
 
+static void addHelpersToEntity( EntityClass* entityClass, const toolpp::FGD::Entity& entity ) {
+	const auto split = []( std::string_view args ){
+		std::vector<std::string> out;
+		for ( std::size_t start = 0; start <= args.size(); ) {
+			std::size_t end = args.find( ',', start );
+			if ( end == std::string_view::npos )
+				end = args.size();
+			std::string part( args.substr( start, end - start ) );
+			part.erase( 0, part.find_first_not_of( " \t\r\n\"" ) );
+			part.erase( part.find_last_not_of( " \t\r\n\"" ) + 1 );
+			out.push_back( part );
+			start = end + 1;
+		}
+		return out;
+	};
+	const auto add = []( std::vector<CopiedString>& list, const std::string& key ){
+		if ( std::none_of( list.begin(), list.end(), [&]( const CopiedString& k ){ return string_equal_nocase( k.c_str(), key.c_str() ); } ) )
+			list.emplace_back( key.c_str() );
+	};
+	for ( const auto& prop : entity.classProperties ) {
+		const auto args = split( prop.arguments );
+		if ( prop.name == "sphere" )
+			add( entityClass->m_spheres, args[0].empty() ? "radius" : args[0] );
+		else if ( prop.name == "line" ) { // only names: nodeid links aren't resolved
+			for ( std::size_t i = 1; i + 1 < args.size(); i += 2 )
+				if ( string_equal_nocase( args[i].c_str(), "targetname" ) && !string_equal_nocase( args[i + 1].c_str(), "targetname" ) && !string_equal_nocase( args[i + 1].c_str(), "target" ) ) // target: drawn already
+					add( entityClass->m_lines, args[i + 1] );
+		}
+		else if ( prop.name == "wirebox" && args.size() >= 2 ) {
+			entityClass->m_wireboxMins = args[0].c_str();
+			entityClass->m_wireboxMaxs = args[1].c_str();
+		}
+	}
+}
+
 static void addModelToEntity( EntityClass* entityClass, const toolpp::FGD::Entity& entity ) {
+	addHelpersToEntity( entityClass, entity );
+	entityClass->decal_is |= findClassProperty( entity, "decal" ) != entity.classProperties.end();
+	entityClass->sprite_is |= findClassProperty( entity, "sprite" ) != entity.classProperties.end();
+	entityClass->overlay_is |= findClassProperty( entity, "overlay" ) != entity.classProperties.end();
+	if ( entityClass->m_spritepath.empty() ) {
+		if ( auto sprite = findClassProperty( entity, "iconsprite" ); sprite != entity.classProperties.end() && !( *sprite ).arguments.empty() ) {
+			StringInputStream istream( ( *sprite ).arguments );
+			Tokeniser& tokeniser = GlobalScriptLibrary().m_pfnNewScriptTokeniser( istream );
+			std::string path = string_to_lowercase( StringStream<64>( PathCleaned( tokeniser.getToken() ) ).c_str() );
+			tokeniser.release();
+			if ( const auto dot = path.rfind( '.' ); dot != std::string::npos && path.find( '/', dot ) == std::string::npos )
+				path.erase( dot ); // .vmt / .spr
+			if ( !path.starts_with( "materials/" ) )
+				path = "materials/" + path;
+			entityClass->m_spritepath = path.c_str();
+		}
+	}
 	if ( !entityClass->m_modelpath.empty() || entityClass->miscmodel_is ) {
 		return;
 	}
-	if ( auto studioProperty = findClassProperty( entity, "studio" ); studioProperty != entity.classProperties.end() ) {
+	auto studioProperty = findClassProperty( entity, "studio" );
+	if ( studioProperty == entity.classProperties.end() ) {
+		studioProperty = findClassProperty( entity, "lightprop" ); // light_spot cone, same syntax
+		entityClass->lightprop_is = studioProperty != entity.classProperties.end();
+	}
+	if ( studioProperty == entity.classProperties.end() ) { // studioprop("path"): fixed model, like studio (env_steam)
+		studioProperty = findClassProperty( entity, "studioprop" );
+		if ( studioProperty != entity.classProperties.end() && (*studioProperty).arguments.find_first_not_of( " \t\r\n" ) == std::string::npos )
+			studioProperty = entity.classProperties.end();
+	}
+	if ( studioProperty != entity.classProperties.end() ) {
 		if ( !(*studioProperty).arguments.empty() ) {
 			StringInputStream istream( (*studioProperty).arguments );
 			Tokeniser& tokeniser = GlobalScriptLibrary().m_pfnNewScriptTokeniser( istream );
-			auto modelNameCleaned = StringStream<64>( PathCleaned( tokeniser.getToken() ) );
-			entityClass->m_modelpath = string_to_lowercase( modelNameCleaned.c_str() );
+			if ( const char* token = tokeniser.getToken() ) { // null for whitespace-only arguments
+				auto modelNameCleaned = StringStream<64>( PathCleaned( token ) );
+				entityClass->m_modelpath = string_to_lowercase( modelNameCleaned.c_str() );
+			}
 		}
 	} else if ( auto studioProperty = findClassProperty( entity, "studioprop" ); studioProperty != entity.classProperties.end() ) {
 		entityClass->miscmodel_is = true;
@@ -274,6 +386,9 @@ static void addMiscToEntity( EntityClass* entityClass, const toolpp::FGD::Entity
 	}
 	if ( auto prop = findClassProperty( entity, "instance" ); prop != entity.classProperties.end() ) {
 		entityClass->instance = true;
+		// shown like a model: the map its "file" names
+		entityClass->miscmodel_is = true;
+		entityClass->m_miscmodel_key = "file";
 	}
 }
 
@@ -372,6 +487,13 @@ void Eclass_ScanFile_fgd( EntityClassCollector& collector, const char *filename 
 void EClass_finalize_fgd( EntityClassCollector& collector ){
 	for ( auto [ name, eclass ] : g_EntityClassFGD_classes )
 	{
+		// no helper in the FGD: Hammer still finds materials/editor/<classname> (ai_goal_assault)
+		if ( eclass->fixedsize && eclass->m_spritepath.empty() && eclass->m_modelpath.empty() && !eclass->miscmodel_is
+		  && !eclass->decal_is && !eclass->overlay_is ) {
+			const auto path = StringStream<128>( "materials/editor/", eclass->name(), ".vmt" );
+			if ( !string_empty( GlobalFileSystem().findFile( path ) ) )
+				eclass->m_spritepath = StringStream<128>( "materials/editor/", eclass->name() ).c_str();
+		}
 		eclass_capture_state( eclass );
 		collector.insert( eclass );
 	}

@@ -35,6 +35,12 @@
 #include <gtkutil/guisettings.h>
 #include <QSplitter>
 #include <QTreeWidget>
+#include <QComboBox>
+#include <QCompleter>
+#include <QStringListModel>
+#include <QTabWidget>
+#include <QTimer>
+#include <set>
 #include <QHeaderView>
 #include <QPlainTextEdit>
 #include <QVBoxLayout>
@@ -50,6 +56,12 @@
 #include <QKeyEvent>
 #include <QButtonGroup>
 #include <QToolTip>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QSpinBox>
+#include <QDoubleSpinBox>
 #include "gtkutil/combobox.h"
 
 #include "os/path.h"
@@ -76,6 +88,13 @@
 #include "groupdialog.h"
 
 #include "select.h"
+#include "brushmanip.h"
+#include "map.h"
+#include "xywindow.h"
+#include <QEventLoop>
+#include "preferencesystem.h"
+#include <QPointer>
+#include <filesystem>
 
 namespace
 {
@@ -102,10 +121,40 @@ const char* SelectedEntity_getValueForKey( const char* key ){
 	return "";
 }
 
+void Scene_Rotate_ParentnameChildren( std::vector<CopiedString> names, const Quaternion& rotation, const Vector3& world_pivot, bool freeze );
+
+// Source "angles" is "pitch yaw roll"; "angle" is yaw only
+static Matrix4 Entity_keyRotation( const Entity& entity ){
+	Vector3 pyr( 0, 0, 0 );
+	if ( !string_parse_vector3( entity.getKeyValue( "angles" ), pyr ) && !string_parse_float( entity.getKeyValue( "angle" ), pyr[1] ) )
+		pyr = Vector3( 0, 0, 0 );
+	return matrix4_rotation_for_euler_xyz_degrees( Vector3( pyr[2], pyr[0], pyr[1] ) );
+}
+
 void Scene_EntitySetKeyValue_Selected_Undoable( const char* key, const char* value ){
 	const auto command = StringStream( "entitySetKeyValue -key ", Quoted( key ), " -value ", Quoted( value ) );
 	UndoableCommand undo( command );
+
+	if ( !string_equal( key, "angles" ) && !string_equal( key, "angle" ) ) {
+		Scene_EntitySetKeyValue_Selected( key, value );
+		return;
+	}
+	// rotating a parent: children ("parentname") follow, around the parent's origin
+	struct Parent { Entity* entity; Matrix4 before; };
+	std::vector<Parent> parents;
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		Entity* entity = Node_getEntity( instance.path().top() );
+		if ( ( instance.childSelected() || Instance_isSelected( instance ) ) && !string_empty( entity->getKeyValue( "targetname" ) ) )
+			parents.push_back( { entity, Entity_keyRotation( *entity ) } );
+	} );
 	Scene_EntitySetKeyValue_Selected( key, value );
+	for ( const auto& parent : parents ) {
+		const Matrix4 delta = matrix4_multiplied_by_matrix4( Entity_keyRotation( *parent.entity ), matrix4_transposed( parent.before ) );
+		Vector3 origin( 0, 0, 0 );
+		string_parse_vector3( parent.entity->getKeyValue( "origin" ), origin );
+		Scene_Rotate_ParentnameChildren( { CopiedString( parent.entity->getKeyValue( "targetname" ) ) }, quaternion_for_matrix4_rotation( delta ), origin, true );
+	}
+	SceneChangeNotify();
 }
 
 
@@ -218,11 +267,151 @@ public:
 	typedef MemberCaller<StringAttribute, void(), &StringAttribute::update> UpdateCaller;
 };
 
+std::string MaterialPicker_dialog( const char* key, const char* current );
 class ShaderAttribute : public StringAttribute
 {
 public:
 	ShaderAttribute( const char* key ) : StringAttribute( key ){
-		GlobalShaderEntryCompletion::instance().connect( StringAttribute::getEntry() );
+		if ( !string_equal( GlobalTexturePrefix_get(), "materials/" ) ) {
+			GlobalShaderEntryCompletion::instance().connect( getEntry() );
+			return;
+		}
+		// Source: the key is the material path without "materials/"
+		GlobalMaterialEntryCompletion::instance().connect( getEntry() );
+		auto *browse = getEntry()->addAction( new_local_icon( "ellipsis.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		browse->setToolTip( "Material Browser" );
+		QObject::connect( browse, &QAction::triggered, [this, key = CopiedString( key )](){
+			const std::string name = MaterialPicker_dialog( key.c_str(), getEntry()->text().toLatin1().constData() );
+			if ( !name.empty() ) {
+				getEntry()->setText( name.c_str() );
+				apply();
+			}
+		} );
+		auto *pick = getEntry()->addAction( new_local_icon( "texture_browser.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		pick->setToolTip( "Use the material selected in the texture browser" );
+		QObject::connect( pick, &QAction::triggered, [this](){
+			const char* name = TextureBrowser_GetSelectedShader();
+			const std::size_t prefix = strlen( GlobalTexturePrefix_get() );
+			if ( shader_equal_prefix( name, GlobalTexturePrefix_get() ) && strlen( name ) > prefix ) { // nothing picked yet: the bare prefix
+				getEntry()->setText( name + prefix );
+				apply();
+			}
+		} );
+	}
+};
+
+std::string ParticlePicker_dialog( const char* current );
+bool ModelPicker_dialog( const char* key, const char* current, std::string& picked );
+std::string SoundPicker_dialog( const char* current );
+
+// info_particle_system effect_name: a name from the game's .pcf files
+class ParticleAttribute final : public StringAttribute
+{
+public:
+	ParticleAttribute( const char* key ) : StringAttribute( key ){
+		auto *pick = getEntry()->addAction( new_local_icon( "ellipsis.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		pick->setToolTip( "Particle Browser" );
+		QObject::connect( pick, &QAction::triggered, [this](){
+			const std::string name = ParticlePicker_dialog( getEntry()->text().toLatin1().constData() );
+			if ( !name.empty() ) {
+				getEntry()->setText( name.c_str() );
+				apply();
+			}
+		} );
+	}
+};
+
+std::string SkyPicker_dialog( const char* key, const char* current );
+// worldspawn "skyname": a sky from materials/skybox/, previewed
+class SkyAttribute final : public StringAttribute
+{
+public:
+	SkyAttribute( const char* key ) : StringAttribute( key ){
+		auto *pick = getEntry()->addAction( new_local_icon( "ellipsis.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		pick->setToolTip( "Skybox Browser" );
+		QObject::connect( pick, &QAction::triggered, [this, key = std::string( key )](){
+			const std::string name = SkyPicker_dialog( key.c_str(), getEntry()->text().toLatin1().constData() );
+			if ( !name.empty() ) {
+				getEntry()->setText( name.c_str() );
+				apply();
+			}
+		} );
+	}
+};
+
+bool ResponseContext_dialog( const char* current, std::string& result );
+// any entity's "ResponseContext": key:value pairs for the response system's rules, previewed
+class ResponseContextAttribute final : public StringAttribute
+{
+public:
+	ResponseContextAttribute( const char* key ) : StringAttribute( key ){
+		auto *pick = getEntry()->addAction( new_local_icon( "ellipsis.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		pick->setToolTip( "Response Context" );
+		QObject::connect( pick, &QAction::triggered, [this](){
+			std::string result;
+			if ( ResponseContext_dialog( getEntry()->text().toLatin1().constData(), result ) ) {
+				getEntry()->setText( result.c_str() );
+				apply();
+			}
+		} );
+	}
+};
+
+std::string EntityClass_pick( const QString& current, const QString& filterText );
+// npc_maker "NPCType", scripted_sequence "m_iszEntity" (FGD npcclass): a class from the Entity Classes picker, npc_ first
+class NpcClassAttribute final : public StringAttribute
+{
+public:
+	NpcClassAttribute( const char* key ) : StringAttribute( key ){
+		auto *pick = getEntry()->addAction( new_local_icon( "class_picker.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		pick->setToolTip( "Entity Classes" );
+		QObject::connect( pick, &QAction::triggered, [this](){
+			const std::string name = EntityClass_pick( getEntry()->text(), "npc_" );
+			if ( !name.empty() ) {
+				getEntry()->setText( name.c_str() );
+				apply();
+			}
+		} );
+	}
+};
+
+std::string ScenePicker_dialog( const char* current ); // choreowindow.cpp: the Choreo Scene dialog
+// logic_choreographed_scene "SceneFile": a .vcd from the game's scenes/
+class SceneAttribute final : public StringAttribute
+{
+public:
+	SceneAttribute( const char* key ) : StringAttribute( key ){
+		auto *pick = getEntry()->addAction( new_local_icon( "ellipsis.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		pick->setToolTip( "Choreo Scene" );
+		QObject::connect( pick, &QAction::triggered, [this](){
+			const std::string name = ScenePicker_dialog( getEntry()->text().toUtf8().constData() );
+			if ( !name.empty() ) {
+				getEntry()->setText( name.c_str() );
+				apply();
+			}
+		} );
+	}
+};
+
+// info_overlay / env_cubemap "sides": VMF side ids of brush faces
+class SidesAttribute final : public StringAttribute
+{
+public:
+	SidesAttribute( const char* key ) : StringAttribute( key ){
+		auto *select = getEntry()->addAction( new_local_icon( "select.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		select->setToolTip( "Select these brush faces" );
+		QObject::connect( select, &QAction::triggered, [this](){
+			Scene_SelectFacesById( getEntry()->text().toLatin1().constData() );
+		} );
+		auto *assign = getEntry()->addAction( new_local_icon( "modify_faces.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		assign->setToolTip( "Use the selected brush faces (Ctrl+Shift+click selects faces)" );
+		QObject::connect( assign, &QAction::triggered, [this](){
+			const CopiedString ids = Scene_SelectedFaceIds();
+			if ( !ids.empty() ) {
+				getEntry()->setText( ids.c_str() );
+				apply();
+			}
+		} );
 	}
 };
 
@@ -304,6 +493,14 @@ public:
 	}
 	typedef MemberCaller<ModelAttribute, void(), &ModelAttribute::update> UpdateCaller;
 	void browse(){
+		std::string picked;
+		if ( ModelPicker_dialog( m_key.c_str(), m_entry->text().toLatin1().constData(), picked ) ) {
+			if ( !picked.empty() ) {
+				m_entry->setText( picked.c_str() );
+				apply();
+			}
+			return;
+		}
 		const char *filename = misc_model_dialog( m_entry->window(), m_entry->text().toLatin1().constData() );
 
 		if ( filename != 0 ) {
@@ -341,12 +538,41 @@ const char* browse_map( QWidget* parent, const char* filepath ){
 	return filename;
 }
 
-class MapAttribute final : public EntityAttribute
+// func_instance "file": a map relative to the edited one's folder, as vbsp looks for it
+// the dialog opens in the game's mapsrc/ (the map's own folder when the map is in it); a new map's instances are
+// relative to mapsrc/
+const char* browse_instance( QWidget* parent, const char* filepath ){
+	const std::filesystem::path mapsrc = std::filesystem::path( EnginePath_get() ) / gamename_get() / "mapsrc";
+	std::filesystem::path mapDir = Map_Unnamed( g_map ) ? mapsrc : std::filesystem::path( Map_Name( g_map ) ).parent_path();
+	const std::filesystem::path current = mapDir / filepath;
+	const bool inMapsrc = !std::filesystem::relative( mapDir, mapsrc ).empty() && *std::filesystem::relative( mapDir, mapsrc ).begin() != "..";
+	const std::string start = ( !string_empty( filepath ) && file_exists( current.string().c_str() ) ? current.parent_path()
+	                          : inMapsrc ? mapDir : mapsrc ).string() + '/';
+	const char* filename = file_dialog( parent, true, "Open Instance File (VMF)", start.c_str(), "map" );
+	if ( filename == 0 )
+		return 0;
+	std::error_code error;
+	std::filesystem::path relative = std::filesystem::relative( filename, mapDir, error );
+	// outside the map's folder: relative to gameinfo.txt's InstancePath, if the file is under it
+	if ( const char* root = GlobalRadiant().getGameDescriptionKeyValue( "gameinfo_instancepath" ); !string_empty( root )
+	  && ( error || relative.empty() || *relative.begin() == ".." ) ) {
+		std::error_code error2;
+		const auto rel2 = std::filesystem::relative( filename, root, error2 );
+		if ( !error2 && !rel2.empty() && *rel2.begin() != ".." )
+			relative = rel2, error.clear();
+	}
+	static std::string result;
+	result = error || relative.empty() ? std::string( filename ) : relative.generic_string();
+	return result.c_str();
+}
+
+template<bool Instance>
+class MapAttributeT final : public EntityAttribute
 {
 	const CopiedString m_key;
 	NonModalEntry *m_entry;
 public:
-	MapAttribute( const char* key ) :
+	MapAttributeT( const char* key ) :
 		m_key( key ),
 		m_entry( new NonModalEntry( ApplyCaller( *this ), UpdateCaller( *this ) ) ){
 		m_entry->setValidator( new KeyValueValidator( m_entry ) );
@@ -362,13 +588,13 @@ public:
 	void apply(){
 		Scene_EntitySetKeyValue_Selected_Undoable( m_key.c_str(), m_entry->text().toLatin1().constData() );
 	}
-	typedef MemberCaller<MapAttribute, void(), &MapAttribute::apply> ApplyCaller;
+	typedef MemberCaller<MapAttributeT, void(), &MapAttributeT::apply> ApplyCaller;
 	void update() override {
 		m_entry->setText( SelectedEntity_getValueForKey( m_key.c_str() ) );
 	}
-	typedef MemberCaller<MapAttribute, void(), &MapAttribute::update> UpdateCaller;
+	typedef MemberCaller<MapAttributeT, void(), &MapAttributeT::update> UpdateCaller;
 	void browse(){
-		const char *filename = browse_map( m_entry->window(), m_entry->text().toLatin1().constData() );
+		const char *filename = ( Instance ? browse_instance : browse_map )( m_entry->window(), m_entry->text().toLatin1().constData() );
 
 		if ( filename != 0 ) {
 			m_entry->setText( filename );
@@ -432,6 +658,14 @@ public:
 	}
 	typedef MemberCaller<SoundAttribute, void(), &SoundAttribute::update> UpdateCaller;
 	void browse(){
+		if ( string_equal( GlobalTexturePrefix_get(), "materials/" ) ) { // Source: soundscripts and the game's packed sounds
+			const std::string sound = SoundPicker_dialog( m_entry->text().toLatin1().constData() );
+			if ( !sound.empty() ) {
+				m_entry->setText( sound.c_str() );
+				apply();
+			}
+			return;
+		}
 		const char *filename = browse_sound( m_entry->window(), m_entry->text().toLatin1().constData() );
 
 		if ( filename != 0 ) {
@@ -451,9 +685,10 @@ class CamAnglesButton
 	typedef Callback<void(const Vector3&)> ApplyCallback;
 	ApplyCallback m_apply;
 public:
-	QPushButton* m_button;
-	CamAnglesButton( const ApplyCallback& apply ) : m_apply( apply ), m_button( new QPushButton( "<-cam" ) ){
-		QObject::connect( m_button, &QAbstractButton::clicked, [this](){
+	QAction* m_button; // an icon inside the field (QLineEdit::addAction)
+	CamAnglesButton( const ApplyCallback& apply ) : m_apply( apply ), m_button( new QAction( new_local_icon( "pick_cam.png" ), "Angles from the 3D view" ) ){
+		m_button->setToolTip( "Take the 3D view's angles" );
+		QObject::connect( m_button, &QAction::triggered, [this](){
 			Vector3 angles( Camera_getAngles( *g_pParentWnd->GetCamWnd() ) );
 			if( !string_equal( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entities" ), "quake" ) ) /* stupid quake bug */
 				angles[0] = -angles[0];
@@ -469,20 +704,249 @@ inline QWidget *new_container_widget(){
 	return w;
 }
 
+// the selected entity turned to look at a point picked in a 2D view, from its origin. The point's depth is the entity's:
+// the top view sets the yaw, the side views the yaw and pitch. lightprop classes (light_spot) keep their pitch as vrad
+// reads it, up positive, in "pitch" too
+static void Entity_lookAt( const char* key, const Vector3& point, int depthAxis ){
+	if ( GlobalSelectionSystem().countSelected() == 0 )
+		return;
+	const scene::Path& path = GlobalSelectionSystem().ultimateSelected().path();
+	Entity* entity = Node_getEntity( path.top() );
+	if ( entity == nullptr && path.size() > 1 )
+		entity = Node_getEntity( path.parent() );
+	if ( entity == nullptr )
+		return;
+	Vector3 origin;
+	if ( !string_parse_vector3( entity->getKeyValue( "origin" ), origin ) )
+		origin = GlobalSelectionSystem().getBoundsSelected().origin;
+	Vector3 target = point;
+	if ( depthAxis >= 0 ) // a 2D view's point: its depth is the entity's; a 3D view's (-1) is used whole
+		target[depthAxis] = origin[depthAxis];
+	const Vector3 d = target - origin;
+	const double horizontal = std::hypot( d.x(), d.y() );
+	if ( horizontal < 0.01 && ( depthAxis == 2 || std::fabs( d.z() ) < 0.01 ) )
+		return;
+	const bool lightprop = entity->getEntityClass().lightprop_is;
+	Vector3 pyr( 0, 0, 0 );
+	if ( !string_parse_vector3( entity->getKeyValue( "angles" ), pyr ) )
+		string_parse_float( entity->getKeyValue( "angle" ), pyr[1] );
+	if ( horizontal >= 0.01 )
+		pyr[1] = radians_to_degrees( std::atan2( d.y(), d.x() ) );
+	if ( depthAxis != 2 )
+		pyr[0] = radians_to_degrees( std::atan2( d.z(), horizontal ) ) * ( lightprop ? 1 : -1 ); // Source: down positive
+	const auto round = []( double angle ){ return std::round( angle_normalised( angle ) * 100 ) / 100; };
+	if ( string_equal( key, "angle" ) ) {
+		Scene_EntitySetKeyValue_Selected_Undoable( key, StringStream<32>( round( pyr[1] ) ) );
+	}
+	else if ( lightprop ) {
+		UndoableCommand undo( "entityLookAt" );
+		Scene_EntitySetKeyValue_Selected( key, StringStream<64>( round( pyr[0] ), ' ', round( pyr[1] ), ' ', round( pyr[2] ) ) );
+		Scene_EntitySetKeyValue_Selected( "pitch", StringStream<32>( round( pyr[0] ) ) );
+	}
+	else {
+		Scene_EntitySetKeyValue_Selected_Undoable( key, StringStream<64>( round( pyr[0] ), ' ', round( pyr[1] ), ' ', round( pyr[2] ) ) );
+	}
+}
+
+// "pick": the next click in a 2D view turns the entity to look at it; again cancels
+class LookAtButton
+{
+public:
+	QAction* m_button; // an icon inside the field, orange while it waits for the click
+	LookAtButton( const char* key ) : m_button( new QAction( new_local_icon( "pick_point.png" ), "Look at" ) ){
+		m_button->setCheckable( true );
+		m_button->setToolTip( "Click a point to look at it\n3D view: the surface under the click (yaw and pitch)\nTop view: yaw, side views: yaw and pitch" );
+		QObject::connect( m_button, &QAction::toggled, [button = m_button]( bool checked ){
+			button->setIcon( new_local_icon( checked ? "pick_point_on.png" : "pick_point.png" ) );
+		} );
+		QObject::connect( m_button, &QAction::toggled, [button = QPointer<QAction>( m_button ), key = CopiedString( key )]( bool checked ){
+			if ( !checked ) {
+				XYWnd_pickPoint( nullptr );
+				CamWnd_pickPoint( nullptr );
+				return;
+			}
+			const auto done = [button, key]( const Vector3& point, int depthAxis ){
+				XYWnd_pickPoint( nullptr );
+				CamWnd_pickPoint( nullptr );
+				if ( button ) {
+					const QSignalBlocker blocker( button );
+					button->setChecked( false );
+					button->setIcon( new_local_icon( "pick_point.png" ) );
+				}
+				Entity_lookAt( key.c_str(), point, depthAxis );
+			};
+			XYWnd_pickPoint( done );
+			CamWnd_pickPoint( [done]( const Vector3& point ){ done( point, -1 ); } );
+		} );
+	}
+};
+
+// the map's entity names, sorted
+static QStringList Scene_targetnames(){
+	std::set<QString> names;
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		if ( const Entity* entity = Node_getEntity( instance.path().top() ) )
+			if ( const char* name = entity->getKeyValue( "targetname" ); !string_empty( name ) )
+				names.insert( name );
+	} );
+	return QStringList( names.begin(), names.end() );
+}
+
+// the unselected entity (not the world) nearest a 2D view's click, within 128 units in the view's plane; null when none
+static Entity* Scene_namedEntityNear( const Vector3& point, int depthAxis ){
+	Entity* nearest = nullptr;
+	float best = 128 * 128;
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		Entity* entity = Node_getEntity( instance.path().top() );
+		if ( entity == nullptr || string_equal( entity->getClassName(), "worldspawn" ) || Instance_isSelected( instance ) )
+			return;
+		Vector3 delta = instance.worldAABB().origin - point;
+		delta[depthAxis] = 0;
+		if ( vector3_length_squared( delta ) < best ) {
+			best = vector3_length_squared( delta );
+			nearest = entity;
+		}
+	} );
+	return nearest;
+}
+
+// <classname>_<n>, the first n not in used (lower case names), which it is added to
+static std::string Targetname_make( const char* classname, std::set<std::string>& used ){
+	std::string base = classname;
+	for ( char& c : base )
+		c = char( tolower( static_cast<unsigned char>( c ) ) );
+	int n = 1;
+	while ( used.contains( base + "_" + std::to_string( n ) ) )
+		++n;
+	return *used.insert( base + "_" + std::to_string( n ) ).first;
+}
+
+// a picked entity's name; an unnamed one is named first (undoable), when its class has a name key; else empty
+static std::string Entity_pickedTargetname( Entity& entity ){
+	if ( const char* name = entity.getKeyValue( "targetname" ); !string_empty( name ) )
+		return name;
+	if ( EntityClass_findAttribute( const_cast<EntityClass&>( entity.getEntityClass() ), "targetname" ) == nullptr ) {
+		globalWarningStream() << "Pick: " << entity.getClassName() << " has no targetname key\n";
+		return {};
+	}
+	std::set<std::string> used;
+	for ( const QString& name : Scene_targetnames() )
+		used.insert( name.toLower().toStdString() );
+	const std::string name = Targetname_make( entity.getClassName(), used );
+	UndoableCommand undo( "entityPickTargetname" );
+	entity.setKeyValue( "targetname", name.c_str() );
+	return name;
+}
+
+// a field naming another entity (FGD target_destination, target_name_or_class, filterclass): completes from the map's
+// names; its "pick" button takes the name of the next clicked entity: the one under the click in the 3D view, or the
+// named one nearest the click in a 2D view
+class TargetAttribute final : public StringAttribute
+{
+	QStringListModel* m_names;
+	QWidget* m_hbox = new_container_widget();
+public:
+	TargetAttribute( const char* key ) : StringAttribute( key ){
+		auto *completer = new QCompleter( getEntry() );
+		completer->setModel( m_names = new QStringListModel( completer ) );
+		completer->setCaseSensitivity( Qt::CaseInsensitive );
+		completer->setFilterMode( Qt::MatchFlag::MatchContains );
+		getEntry()->setCompleter( completer );
+		auto *pick = getEntry()->addAction( new_local_icon( "pick_entity.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		pick->setCheckable( true );
+		pick->setToolTip( "Pick: click an entity in the 3D view (or near one in a 2D view) to use its targetname; an unnamed one is named <classname>_<n>" );
+		m_hbox->layout()->addWidget( getEntry() );
+		QObject::connect( pick, &QAction::toggled, [pick]( bool checked ){
+			pick->setIcon( new_local_icon( checked ? "pick_entity_on.png" : "pick_entity.png" ) );
+		} );
+		QObject::connect( pick, &QAction::toggled, [button = QPointer<QAction>( pick ), key = CopiedString( key )]( bool checked ){
+			if ( !checked ) {
+				XYWnd_pickPoint( nullptr );
+				CamWnd_pickEntity( nullptr );
+				return;
+			}
+			const auto done = [button, key]( Entity* entity ){
+				XYWnd_pickPoint( nullptr );
+				CamWnd_pickEntity( nullptr );
+				if ( button ) {
+					const QSignalBlocker blocker( button );
+					button->setChecked( false );
+					button->setIcon( new_local_icon( "pick_entity.png" ) );
+				}
+				if ( entity != nullptr ) {
+					if ( const std::string name = Entity_pickedTargetname( *entity ); !name.empty() )
+						Scene_EntitySetKeyValue_Selected_Undoable( key.c_str(), name.c_str() );
+				}
+				else
+					globalWarningStream() << "Pick: no entity there\n";
+			};
+			CamWnd_pickEntity( [done]( Entity* entity ){ done( entity ); } );
+			XYWnd_pickPoint( [done]( const Vector3& point, int depthAxis ){ done( Scene_namedEntityNear( point, depthAxis ) ); } );
+		} );
+	}
+	QWidget* getWidget() const override {
+		return m_hbox;
+	}
+	void update() override {
+		StringAttribute::update();
+		m_names->setStringList( Scene_targetnames() );
+	}
+};
+
+// this entity's own name (FGD target_source): "fix" names each selected entity <classname>_<n>, the first n free in the map
+class TargetnameAttribute final : public StringAttribute
+{
+	QWidget* m_hbox = new_container_widget();
+public:
+	TargetnameAttribute( const char* key ) : StringAttribute( key ){
+		auto *fix = getEntry()->addAction( new_local_icon( "name_fix.png" ), QLineEdit::ActionPosition::TrailingPosition );
+		fix->setToolTip( "Make a name: <classname>_<number>" );
+		m_hbox->layout()->addWidget( getEntry() );
+		QObject::connect( fix, &QAction::triggered, [key = CopiedString( key )]{
+			std::set<std::string> used;
+			for ( const QString& name : Scene_targetnames() )
+				used.insert( name.toLower().toStdString() );
+			struct Collect : public SelectionSystem::Visitor {
+				mutable std::vector<Entity*> selected;
+				void visit( scene::Instance& instance ) const override {
+					Entity* entity = Node_getEntity( instance.path().top() );
+					if ( entity == nullptr && instance.path().size() > 1 )
+						entity = Node_getEntity( instance.path().parent() );
+					if ( entity != nullptr && std::find( selected.begin(), selected.end(), entity ) == selected.end() && !string_equal( entity->getClassName(), "worldspawn" ) )
+						selected.push_back( entity );
+				}
+			} collect;
+			GlobalSelectionSystem().foreachSelected( collect );
+			const std::vector<Entity*>& selected = collect.selected;
+			if ( selected.empty() )
+				return;
+			UndoableCommand undo( "entityFixTargetname" );
+			for ( Entity* entity : selected )
+				entity->setKeyValue( key.c_str(), Targetname_make( entity->getClassName(), used ).c_str() );
+		} );
+	}
+	QWidget* getWidget() const override {
+		return m_hbox;
+	}
+};
+
 class AngleAttribute final : public EntityAttribute
 {
 	const CopiedString m_key;
 	NonModalEntry* m_entry;
 	CamAnglesButton m_butt;
+	LookAtButton m_pick;
 	QWidget *m_hbox;
 public:
 	AngleAttribute( const char* key ) :
 		m_key( key ),
 		m_entry( new NonModalEntry( ApplyCaller( *this ), UpdateCaller( *this ) ) ),
 		m_butt( ApplyVecCaller( *this ) ),
+		m_pick( key ),
 		m_hbox( new_container_widget() ){
 		m_hbox->layout()->addWidget( m_entry );
-		m_hbox->layout()->addWidget( m_butt.m_button );
+		m_entry->addAction( m_pick.m_button, QLineEdit::ActionPosition::TrailingPosition );
+		m_entry->addAction( m_butt.m_button, QLineEdit::ActionPosition::TrailingPosition );
 	}
 	void release() override {
 		delete this;
@@ -533,7 +997,7 @@ public:
 		m_hbox( new_container_widget() ){
 		static_cast<QHBoxLayout*>( m_hbox->layout() )->addLayout( m_radio.m_hbox );
 		m_hbox->layout()->addWidget( m_entry );
-		m_hbox->layout()->addWidget( m_butt.m_button );
+		m_entry->addAction( m_butt.m_button, QLineEdit::ActionPosition::TrailingPosition );
 		QObject::connect( m_radio.m_radio, &QButtonGroup::idClicked, ApplyRadioCaller( *this ) );
 	}
 	void release() override {
@@ -614,16 +1078,19 @@ class AnglesAttribute final : public EntityAttribute
 	const CopiedString m_key;
 	AnglesEntry m_angles;
 	CamAnglesButton m_butt;
+	LookAtButton m_pick;
 	QWidget* m_hbox;
 public:
 	AnglesAttribute( const char* key ) :
 		m_key( key ),
 		m_butt( ApplyVecCaller( *this ) ),
+		m_pick( key ),
 		m_hbox( new_container_widget() ){
 		m_hbox->layout()->addWidget( m_angles.m_pitch = new NonModalEntry( ApplyCaller( *this ), UpdateCaller( *this ) ) );
 		m_hbox->layout()->addWidget( m_angles.m_yaw = new NonModalEntry( ApplyCaller( *this ), UpdateCaller( *this ) ) );
 		m_hbox->layout()->addWidget( m_angles.m_roll = new NonModalEntry( ApplyCaller( *this ), UpdateCaller( *this ) ) );
-		m_hbox->layout()->addWidget( m_butt.m_button );
+		m_angles.m_roll->addAction( m_pick.m_button, QLineEdit::ActionPosition::TrailingPosition );
+		m_angles.m_roll->addAction( m_butt.m_button, QLineEdit::ActionPosition::TrailingPosition );
 	}
 	void release() override {
 		delete this;
@@ -744,6 +1211,7 @@ class ListAttribute final : public EntityAttribute
 {
 	const CopiedString m_key;
 	QComboBox* m_combo;
+	QWidget* m_widget = m_combo;
 	const ListAttributeType& m_type;
 public:
 	ListAttribute( const char* key, const ListAttributeType& type ) :
@@ -755,24 +1223,50 @@ public:
 			m_combo->addItem( name.c_str() );
 		}
 		QObject::connect( m_combo, QOverload<int>::of( &QComboBox::activated ), ApplyCaller( *this ) );
+		if ( string_equal_nocase( key, "soundscape" ) ) { // env_soundscape: the Soundscape Browser at its right
+			m_widget = new QWidget;
+			auto *row = new QHBoxLayout( m_widget );
+			row->setContentsMargins( 0, 0, 0, 0 );
+			row->addWidget( m_combo, 1 );
+			auto *browse = new QToolButton;
+			browse->setIcon( new_local_icon( "ellipsis.png" ) );
+			browse->setAutoRaise( true );
+			browse->setToolTip( "Soundscape Browser" );
+			row->addWidget( browse );
+			QObject::connect( browse, &QToolButton::clicked, [this]{
+				std::string SoundscapeBrowser_dialog( const char* current );
+				const std::string name = SoundscapeBrowser_dialog( SelectedEntity_getValueForKey( m_key.c_str() ) );
+				if ( !name.empty() )
+					Scene_EntitySetKeyValue_Selected_Undoable( m_key.c_str(), name.c_str() );
+			} );
+		}
 	}
 	void release() override {
 		delete this;
 	}
 	QWidget* getWidget() const override {
-		return m_combo;
+		return m_widget;
 	}
 	void apply(){
-		// looks safe to assume that user actions wont make m_combo->currentIndex() -1
-		Scene_EntitySetKeyValue_Selected_Undoable( m_key.c_str(), m_type[m_combo->currentIndex()].second.c_str() );
+		// the extra last item is the entity's own value that is not in the list: picking it changes nothing
+		if ( const int index = m_combo->currentIndex(); index >= 0 && index < static_cast<int>( std::distance( m_type.begin(), m_type.end() ) ) )
+			Scene_EntitySetKeyValue_Selected_Undoable( m_key.c_str(), m_type[index].second.c_str() );
 	}
 	typedef MemberCaller<ListAttribute, void(), &ListAttribute::apply> ApplyCaller;
 
 	void update() override {
+		const int count = static_cast<int>( std::distance( m_type.begin(), m_type.end() ) );
+		while ( m_combo->count() > count )
+			m_combo->removeItem( count );
 		const char* value = SelectedEntity_getValueForKey( m_key.c_str() );
 		ListAttributeType::const_iterator i = m_type.findValue( value );
 		if ( i != m_type.end() ) {
 			m_combo->setCurrentIndex( static_cast<int>( std::distance( m_type.begin(), i ) ) );
+		}
+		else if ( !string_empty( value ) ) {
+			// show the value the map really has, not the first choice
+			m_combo->addItem( QString( value ) + " (not in list)" );
+			m_combo->setCurrentIndex( count );
 		}
 		else
 		{
@@ -790,7 +1284,7 @@ namespace
 {
 bool g_entityInspector_windowConstructed = false;
 
-QTreeWidget* g_entityClassList;
+QComboBox* g_entityClassList;
 QPlainTextEdit* g_entityClassComment;
 
 struct EntityFlags {
@@ -925,24 +1419,96 @@ const char* keyvalues_valueforkey( KeyValues& keyvalues, const char* key ){
 Q_DECLARE_METATYPE( EntityClass* )
 class EntityClassListStoreAppend : public EntityClassVisitor
 {
-	QTreeWidget* tree;
+	QComboBox* combo;
 public:
-	EntityClassListStoreAppend( QTreeWidget* tree_ ) : tree( tree_ ){
+	EntityClassListStoreAppend( QComboBox* combo_ ) : combo( combo_ ){
 	}
 	void visit( EntityClass* e ) override {
-		auto *item = new QTreeWidgetItem( tree );
-		item->setData( 0, Qt::ItemDataRole::DisplayRole, e->name() );
-		item->setData( 0, Qt::ItemDataRole::UserRole, QVariant::fromValue( e ) );
+		combo->addItem( e->name(), QVariant::fromValue( e ) );
 	}
 };
 
 void EntityClassList_fill(){
 	EntityClassListStoreAppend append( g_entityClassList );
 	GlobalEntityClassManager().forEach( append );
+	g_entityClassList->model()->sort( 0 );
 }
 
 void EntityClassList_clear(){
 	g_entityClassList->clear();
+}
+
+// the class picker: every class in a grid as the Models panel, its model live in the cell (drag turns them), else its
+// picture (the FGD iconsprite, or a square of the class colour); a double click or OK picks it as the class list does
+// (the class for new entities, and the selected entities' class)
+// ponytail: classes whose model comes from their "model" key (prop_static) have no fixed model: their colour or sprite
+struct ClassGridItem { QString name; std::string model; QPixmap icon; QString tip; };
+QWidget* ClassGrid_create( std::vector<ClassGridItem>&& items, int current, std::function<void()> activated ); // particlewindow.cpp
+void ClassGrid_setFilter( QWidget* grid, const QString& text );
+int ClassGrid_current( QWidget* grid );
+#include "image.h"
+#include "iimage.h"
+static QPixmap EntityClass_icon( EntityClass* e ){
+	static std::map<EntityClass*, QPixmap> cache;
+	if ( const auto found = cache.find( e ); found != cache.end() )
+		return found->second;
+	QPixmap icon;
+	if ( !e->m_spritepath.empty() )
+		if ( Image* image = QERApp_LoadImage( nullptr, e->m_spritepath.c_str() ) ) {
+			icon = QPixmap::fromImage( QImage( image->getRGBAPixels(), image->getWidth(), image->getHeight(), QImage::Format_RGBA8888 )
+			                           .scaled( 96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation ) );
+			image->release();
+		}
+	if ( icon.isNull() ) {
+		icon = QPixmap( 96, 96 );
+		icon.fill( QColor::fromRgbF( e->color[0], e->color[1], e->color[2] ) );
+	}
+	return cache.emplace( e, icon ).first->second;
+}
+// a class name from the picker, opened at current and filtered by filter; "" on Cancel
+std::string EntityClass_pick( const QString& current_, const QString& filterText ){
+	QDialog dialog( MainFrame_getWindow(), Qt::Dialog | Qt::WindowCloseButtonHint );
+	dialog.setWindowTitle( "Entity Classes" );
+	dialog.resize( 1200, 720 );
+	auto *vbox = new QVBoxLayout( &dialog );
+	auto *filter = new QLineEdit;
+	filter->setPlaceholderText( "Filter" );
+	filter->setClearButtonEnabled( true );
+	vbox->addWidget( filter );
+	std::vector<ClassGridItem> items;
+	int current = -1;
+	const QString& currentName = current_;
+	for ( int i = 0; i < g_entityClassList->count(); ++i )
+		if ( EntityClass* e = g_entityClassList->itemData( i ).value<EntityClass*>() ) {
+			if ( current < 0 && QString( e->name() ).compare( currentName, Qt::CaseInsensitive ) == 0 )
+				current = int( items.size() );
+			items.push_back( { e->name(), e->m_modelpath.c_str(), EntityClass_icon( e ), e->comments() } );
+		}
+	std::vector<QString> names;
+	for ( const auto& item : items )
+		names.push_back( item.name );
+	QWidget* grid = ClassGrid_create( std::move( items ), current, [&dialog]{ dialog.accept(); } );
+	vbox->addWidget( grid, 1 );
+	QObject::connect( filter, &QLineEdit::textChanged, [grid]( const QString& text ){ ClassGrid_setFilter( grid, text ); } );
+	filter->setText( filterText );
+	auto *buttons = new QDialogButtonBox( QDialogButtonBox::Ok | QDialogButtonBox::Cancel );
+	vbox->addWidget( buttons );
+	QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
+	QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
+	filter->setFocus();
+	if ( dialog.exec() == QDialog::Accepted && ClassGrid_current( grid ) >= 0 )
+		return names[ClassGrid_current( grid )].toStdString();
+	return {};
+}
+void EntityClass_pickDialog(){
+	const QString name = QString::fromStdString( EntityClass_pick( g_entityClassList->currentText(), "" ) );
+	if ( !name.isEmpty() ) {
+		const int index = g_entityClassList->findText( name );
+		if ( index >= 0 ) {
+			g_entityClassList->setCurrentIndex( index );
+			Scene_EntitySetClassname_Selected( name.toLatin1().constData() );
+		}
+	}
 }
 
 void SetComment( EntityClass* eclass ){
@@ -1038,22 +1604,39 @@ void SpawnFlags_setEntityClass( EntityClass* eclass ){
 	}
 }
 
+EntityClass* EntityInspector_chosenClass(){
+	if ( g_entityClassList == nullptr )
+		return nullptr;
+	const int index = g_entityClassList->findText( g_entityClassList->currentText(), Qt::MatchFlag::MatchFixedString );
+	return index >= 0 ? g_entityClassList->itemData( index ).value<EntityClass*>() : nullptr;
+}
+
 void EntityClassList_selectEntityClass( EntityClass* eclass ){
-	const auto list = g_entityClassList->findItems( eclass->name(), Qt::MatchFlag::MatchFixedString );
-	g_entityClassList->setCurrentItem( !list.isEmpty()
-	                                   ? list.first()
-	                                   : nullptr );
+	g_entityClassList->setCurrentIndex( g_entityClassList->findText( eclass->name(), Qt::MatchFlag::MatchFixedString ) );
+	g_entityClassList->setEditText( eclass->name() ); // show unknown classes too
 	// g_entityClassComment is only updated via g_entityClassList selection change
 	// using special nullprt case to also update it on selection of unknown entity added during runtime
 	// hence this->EntityClassList_selection_changed()->SetComment() must handle nullptr
 }
 
-void EntityInspector_appendAttribute( const EntityClassAttributePair& attributePair, EntityAttribute& attribute ){
+bool g_entityInspector_propertyGrid = false; // Preferences > Entities: the Properties tab as a lined two-column grid
+
+QLabel* EntityInspector_appendAttribute( const EntityClassAttributePair& attributePair, EntityAttribute& attribute ){
 	const char* keyname = EntityClassAttributePair_getDisplayName( attributePair );
 	auto *label = new QLabel( keyname );
+	label->setObjectName( attributePair.first.c_str() ); // the key, for the search box
 	EntityAttribute_setTooltip( label, attributePair.second.m_name.c_str(), attributePair.second.m_description.c_str() );
 	DialogGrid_packRow( g_attributeBox, attribute.getWidget(), label );
+	if ( g_entityInspector_propertyGrid ) {
+		const int row = g_attributeBox->rowCount() - 1;
+		g_attributeBox->removeWidget( label );
+		g_attributeBox->addWidget( label, row, 0 ); // left, like a property grid
+		label->setIndent( 14 );
+		label->setStyleSheet( "QLabel { border-bottom: 1px solid palette(midlight); border-right: 1px solid palette(midlight); padding: 2px; }" );
+	}
+	return label;
 }
+
 
 
 template<typename Attribute>
@@ -1083,14 +1666,21 @@ public:
 		m_creators.insert( Creators::value_type( "real3", &StatelessAttributeCreator<Vector3Attribute>::create ) );
 		m_creators.insert( Creators::value_type( "angles", &StatelessAttributeCreator<AnglesAttribute>::create ) );
 		m_creators.insert( Creators::value_type( "color", &StatelessAttributeCreator<ColorAttribute>::create ) );
-		m_creators.insert( Creators::value_type( "target", &StatelessAttributeCreator<StringAttribute>::create ) );
-		m_creators.insert( Creators::value_type( "targetname", &StatelessAttributeCreator<StringAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "target", &StatelessAttributeCreator<TargetAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "targetname", &StatelessAttributeCreator<TargetnameAttribute>::create ) );
 		m_creators.insert( Creators::value_type( "sound", &StatelessAttributeCreator<SoundAttribute>::create ) );
 		m_creators.insert( Creators::value_type( "shader", &StatelessAttributeCreator<ShaderAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "particlesystem", &StatelessAttributeCreator<ParticleAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "scene", &StatelessAttributeCreator<SceneAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "npcclass", &StatelessAttributeCreator<NpcClassAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "skyname", &StatelessAttributeCreator<SkyAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "responsecontext", &StatelessAttributeCreator<ResponseContextAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "sidelist", &StatelessAttributeCreator<SidesAttribute>::create ) );
 		m_creators.insert( Creators::value_type( "texture", &StatelessAttributeCreator<TextureAttribute>::create ) );
 		m_creators.insert( Creators::value_type( "model", &StatelessAttributeCreator<ModelAttribute>::create ) );
 		m_creators.insert( Creators::value_type( "skin", &StatelessAttributeCreator<StringAttribute>::create ) );
-		m_creators.insert( Creators::value_type( "map", &StatelessAttributeCreator<MapAttribute>::create ) );
+		m_creators.insert( Creators::value_type( "map", &StatelessAttributeCreator<MapAttributeT<false>>::create ) );
+		m_creators.insert( Creators::value_type( "instance_file", &StatelessAttributeCreator<MapAttributeT<true>>::create ) );
 	}
 	EntityAttribute* create( const char* type, const char* name ){
 		Creators::iterator i = m_creators.find( type );
@@ -1129,6 +1719,7 @@ void EntityInspector_setEntityClass( EntityClass *eclass ){
 				EntityInspector_appendAttribute( pair, *g_entityAttributes.back() );
 			}
 		}
+		g_attributeBox->setVerticalSpacing( g_entityInspector_propertyGrid ? 0 : -1 );
 	}
 }
 
@@ -1191,6 +1782,95 @@ static void UpdateOutputStore() {
 		g_entoutputs_store->resizeColumnToContents( i );
 }
 
+QTreeWidget* g_entinputs_store = nullptr;
+QWidget* g_entityInspector_rawWidget = nullptr;
+bool g_entityInspector_showDescription = true;
+bool g_entityInspector_showRaw = true;
+QLineEdit* g_attributeSearch = nullptr;
+std::vector<std::pair<CopiedString, CopiedString>> g_copiedKeyValues;
+
+// the search box: attribute rows whose name or key has its text
+static void EntityInspector_filterAttributes(){
+	if ( g_attributeBox == nullptr || g_attributeSearch == nullptr )
+		return;
+	const QString text = g_attributeSearch->text();
+	for ( int row = 0; row < g_attributeBox->rowCount(); ++row ) {
+		QLayoutItem* labelItem = g_attributeBox->itemAtPosition( row, 0 );
+		auto *label = labelItem != nullptr ? qobject_cast<QLabel*>( labelItem->widget() ) : nullptr;
+		if ( label == nullptr )
+			continue;
+		const bool shown = text.isEmpty() || label->text().contains( text, Qt::CaseInsensitive ) || label->objectName().contains( text, Qt::CaseInsensitive );
+		label->setVisible( shown );
+		if ( QLayoutItem* field = g_attributeBox->itemAtPosition( row, 1 ); field != nullptr && field->widget() != nullptr )
+			field->widget()->setVisible( shown );
+	}
+}
+
+// Inputs: the outputs of every entity that target the selected one by name
+static void EntityInspector_updateInputs(){
+	if ( g_entinputs_store == nullptr )
+		return;
+	g_entinputs_store->clear();
+	const char* name = keyvalues_valueforkey( g_selectedKeyValues, "targetname" );
+	if ( string_empty( name ) )
+		return;
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		Entity* entity = Node_getEntity( instance.path().top() );
+		if ( entity == nullptr )
+			return;
+		Outputs outputs;
+		Entity_GetOutputs( *entity, outputs );
+		for ( EntityOutput* output : outputs ) {
+			// value: target, input, parameter, delay, uses
+			const QStringList parts = QString( output->value().c_str() ).split( output->separator() );
+			if ( !parts.isEmpty() && parts[0].compare( name, Qt::CaseInsensitive ) == 0 ) {
+				const char* source = entity->getKeyValue( "targetname" );
+				QStringList row{ string_empty( source ) ? entity->getClassName() : source, output->key().c_str() };
+				row << parts.mid( 1 );
+				auto *item = new QTreeWidgetItem( row );
+				item->setData( 0, Qt::ItemDataRole::UserRole, QVariant::fromValue( reinterpret_cast<quintptr>( entity ) ) );
+				g_entinputs_store->addTopLevelItem( item );
+			}
+		}
+	} );
+}
+
+// keys whose values differ among the selected entities
+static std::set<CopiedString> Entity_differentKeys_Selected(){
+	std::set<CopiedString> different;
+	if ( GlobalSelectionSystem().countSelected() < 2 )
+		return different;
+	struct Visitor final : SelectionSystem::Visitor {
+		std::set<CopiedString>& different;
+		mutable std::set<Entity*> visited;
+		Visitor( std::set<CopiedString>& different ) : different( different ){
+		}
+		void visit( scene::Instance& instance ) const override {
+			Entity* entity = Node_getEntity( instance.path().top() );
+			if ( entity == nullptr && instance.path().size() != 1 )
+				entity = Node_getEntity( instance.path().parent() );
+			if ( entity == nullptr || !visited.insert( entity ).second )
+				return;
+			for ( const auto& [key, value] : g_selectedKeyValues )
+				if ( !string_equal( entity->getKeyValue( key.c_str() ), value.c_str() ) )
+					different.insert( key );
+		}
+	} visitor( different );
+	GlobalSelectionSystem().foreachSelected( visitor );
+	return different;
+}
+
+void EntityInspector_updateKeyValues();
+// Preferences: switching the Property Grid rebuilds the Properties tab
+void EntityInspector_setPropertyGrid( bool on ){
+	if ( on == g_entityInspector_propertyGrid )
+		return;
+	g_entityInspector_propertyGrid = on;
+	g_current_attributes = nullptr;
+	if ( g_attributeBox != nullptr )
+		EntityInspector_updateKeyValues();
+}
+
 void EntityInspector_updateKeyValues(){
 	g_selectedKeyValues.clear();
 	g_selectedDefaultKeyValues.clear();
@@ -1198,14 +1878,34 @@ void EntityInspector_updateKeyValues(){
 
 	EntityInspector_setEntityClass( GlobalEntityClassManager().findOrInsert( keyvalues_valueforkey( g_selectedKeyValues, "classname" ), false ) );
 
+	// one env_soundscape selected: its soundscape is heard
+	void Soundscape_preview( const char* name );
+	Soundscape_preview( GlobalSelectionSystem().countSelected() == 1 && string_equal_prefix_nocase( keyvalues_valueforkey( g_selectedKeyValues, "classname" ), "env_soundscape" )
+	                    ? keyvalues_valueforkey( g_selectedKeyValues, "soundscape" ) : "" );
+	// one ambient_generic selected: its sound is heard once
+	void Sound_previewOnce( const char* message );
+	Sound_previewOnce( GlobalSelectionSystem().countSelected() == 1 && string_equal_nocase( keyvalues_valueforkey( g_selectedKeyValues, "classname" ), "ambient_generic" )
+	                   ? keyvalues_valueforkey( g_selectedKeyValues, "message" ) : "" );
+
 	EntityInspector_updateSpawnflags();
 
 	g_entprops_store->clear();
 	// Walk through list and add pairs
+	const auto different = Entity_differentKeys_Selected();
 	for ( const auto&[ key, value ] : g_selectedKeyValues )
 	{
-		g_entprops_store->addTopLevelItem( new QTreeWidgetItem( { key.c_str(), value.c_str() } ) );
+		auto *item = new QTreeWidgetItem( { key.c_str(), value.c_str() } );
+		if ( different.contains( key ) ) {
+			item->setText( 1, "(different)" );
+			item->setData( 1, Qt::ItemDataRole::UserRole, value.c_str() );
+			item->setToolTip( 1, "The selected entities have different values" );
+			QFont font = item->font( 1 );
+			font.setItalic( true );
+			item->setFont( 1, font );
+		}
+		g_entprops_store->addTopLevelItem( item );
 	}
+	EntityInspector_updateInputs();
 
 	// walk through outputs and add
 	if ( string_equal( GlobalRadiant().getGameDescriptionKeyValue( "no_outputs" ), "0" ) )
@@ -1224,6 +1924,7 @@ void EntityInspector_updateKeyValues(){
 	{
 		attr->update();
 	}
+	EntityInspector_filterAttributes();
 }
 
 class EntityInspectorDraw
@@ -1318,16 +2019,17 @@ void EntityInspector_clearAllKeyValues(){
 // =============================================================================
 // callbacks
 
-static void EntityClassList_selection_changed( QTreeWidgetItem *current, QTreeWidgetItem *previous ){
-	SetComment( current != nullptr
-	            ? current->data( 0, Qt::ItemDataRole::UserRole ).value<EntityClass*>()
+static void EntityClassList_selection_changed( int index ){
+	SetComment( index >= 0
+	            ? g_entityClassList->itemData( index ).value<EntityClass*>()
 	            : nullptr );
 }
 
 static void EntityProperties_selection_changed( QTreeWidgetItem *item, int column ){
 	if( item != nullptr ){
 		g_entityKeyEntry->setText( item->text( 0 ) );
-		g_entityValueEntry->setText( item->text( 1 ) );
+		// a "(different)" row keeps the first entity's value as data
+		g_entityValueEntry->setText( item->data( 1, Qt::ItemDataRole::UserRole ).isValid() ? item->data( 1, Qt::ItemDataRole::UserRole ).toString() : item->text( 1 ) );
 	}
 }
 
@@ -1360,6 +2062,22 @@ protected:
 }
 g_pressedKeysFilter;
 
+// the class list's dropdown and its completion popup: typed letters search them, not fire one-key shortcuts (N hid the panel)
+class : public QObject
+{
+protected:
+	bool eventFilter( QObject *obj, QEvent *event ) override {
+		if( event->type() == QEvent::ShortcutOverride ) {
+			auto *keyEvent = static_cast<QKeyEvent *>( event );
+			if( !keyEvent->text().isEmpty() && keyEvent->text().at( 0 ).isPrint()
+			 && !( keyEvent->modifiers() & ( Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier ) ) )
+				event->accept();
+		}
+		return QObject::eventFilter( obj, event );
+	}
+}
+g_typingFilter;
+
 void EntityOutputs_AddItem(){
 	class EntityGetKeyValues : public SelectionSystem::Visitor
 	{
@@ -1377,14 +2095,147 @@ void EntityOutputs_AddItem(){
 		}
 	} visitor;
 	GlobalSelectionSystem().foreachSelected( visitor );
+	if ( visitor.m_visited.empty() )
+		return;
+
+	// map targetnames -> their classes, for the Target list and the Input list of the chosen target
+	std::map<QString, std::set<EntityClass*>> targets;
+	std::set<EntityClass*> mapClasses;
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		if ( Entity* entity = Node_getEntity( instance.path().top() ) ) {
+			EntityClass* eclass = const_cast<EntityClass*>( &entity->getEntityClass() );
+			mapClasses.insert( eclass );
+			if ( const char* name = entity->getKeyValue( "targetname" ); !string_empty( name ) )
+				targets[name].insert( eclass );
+		}
+	} );
+	const auto names = []( const auto& classes, EntityClassAttributes EntityClass::* list ){
+		QStringList result;
+		for ( const EntityClass* eclass : classes )
+			for ( const auto& [ name, attr ] : eclass->*list )
+				result << name.c_str();
+		result.removeDuplicates();
+		result.sort( Qt::CaseInsensitive );
+		return result;
+	};
+	std::set<EntityClass*> selectedClasses;
+	for ( auto* entity : visitor.m_visited )
+		selectedClasses.insert( const_cast<EntityClass*>( &entity->getEntityClass() ) );
+
+	QDialog dialog( g_entoutputs_store->window() );
+	dialog.setWindowTitle( "Add Output" );
+	auto *form = new QFormLayout( &dialog );
+	const auto makeCombo = []( const QStringList& items ){
+		auto *combo = new QComboBox;
+		combo->setEditable( true );
+		combo->setInsertPolicy( QComboBox::NoInsert );
+		combo->addItems( items );
+		combo->setCurrentIndex( -1 );
+		combo->completer()->setFilterMode( Qt::MatchContains );
+		combo->setMinimumWidth( 280 );
+		return combo;
+	};
+	auto *outputCombo = makeCombo( names( selectedClasses, &EntityClass::m_outputs ) );
+	QStringList targetNames;
+	for ( const auto& [ name, classes ] : targets )
+		targetNames << name;
+	targetNames << "!activator" << "!caller" << "!self" << "!player" << "!picker";
+	auto *targetCombo = makeCombo( targetNames );
+	// pick: the next entity clicked in the 3D view (or near a 2D view's click) names the target; the dialog stops
+	// blocking the main window until then
+	auto *pick = targetCombo->lineEdit()->addAction( new_local_icon( "pick_entity.png" ), QLineEdit::ActionPosition::TrailingPosition );
+	pick->setToolTip( "Pick: click an entity in the 3D view (or near one in a 2D view)" );
+	const auto setModal = [&dialog]( bool modal ){
+		dialog.hide();
+		dialog.setWindowModality( modal ? Qt::ApplicationModal : Qt::NonModal );
+		dialog.show();
+		dialog.raise();
+		dialog.activateWindow();
+	};
+	const auto picked = [&dialog, targetCombo, pick, setModal]( Entity* entity ){
+		XYWnd_pickPoint( nullptr );
+		CamWnd_pickEntity( nullptr );
+		pick->setIcon( new_local_icon( "pick_entity.png" ) );
+		if ( entity != nullptr ) {
+			if ( const std::string name = Entity_pickedTargetname( *entity ); !name.empty() )
+				targetCombo->setEditText( name.c_str() );
+		}
+		else
+			globalWarningStream() << "Pick: no entity there\n";
+		if ( dialog.isVisible() )
+			setModal( true );
+	};
+	QObject::connect( pick, &QAction::triggered, [pick, setModal, picked]{
+		pick->setIcon( new_local_icon( "pick_entity_on.png" ) );
+		CamWnd_pickEntity( [picked]( Entity* entity ){ picked( entity ); } );
+		XYWnd_pickPoint( [picked]( const Vector3& point, int depthAxis ){ picked( Scene_namedEntityNear( point, depthAxis ) ); } );
+		setModal( false );
+	} );
+	auto *inputCombo = makeCombo( {} );
+	auto *paramEdit = new QLineEdit;
+	auto *delaySpin = new QDoubleSpinBox;
+	delaySpin->setRange( 0, 100000 );
+	delaySpin->setDecimals( 2 );
+	auto *onceCheck = new QCheckBox( "Fire once only" );
+	form->addRow( "My output named:", outputCombo );
+	form->addRow( "Targets entities named:", targetCombo );
+	form->addRow( "Via this input:", inputCombo );
+	form->addRow( "With a parameter override of:", paramEdit );
+	form->addRow( "After a delay in seconds of:", delaySpin );
+	form->addRow( "", onceCheck );
+	auto *buttons = new QDialogButtonBox( QDialogButtonBox::Ok | QDialogButtonBox::Cancel );
+	form->addRow( buttons );
+	QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
+	QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
+
+	// inputs of the classes the target name points at; any input on the map when it matches nothing (e.g. !activator)
+	const auto updateInputs = [&]( const QString& target ){
+		const QString current = inputCombo->currentText();
+		const auto it = targets.find( target );
+		inputCombo->clear();
+		inputCombo->addItems( names( it != targets.end() ? it->second : mapClasses, &EntityClass::m_inputs ) );
+		inputCombo->setEditText( current );
+	};
+	const auto updateOk = [&]{
+		buttons->button( QDialogButtonBox::Ok )->setEnabled( !outputCombo->currentText().trimmed().isEmpty()
+		                                                  && !targetCombo->currentText().trimmed().isEmpty()
+		                                                  && !inputCombo->currentText().trimmed().isEmpty() );
+	};
+	QObject::connect( targetCombo, &QComboBox::editTextChanged, [&]( const QString& text ){ updateInputs( text ); updateOk(); } );
+	QObject::connect( outputCombo, &QComboBox::editTextChanged, updateOk );
+	QObject::connect( inputCombo, &QComboBox::editTextChanged, updateOk );
+	updateInputs( "" );
+	updateOk();
+
+	{ // exec(), but the dialog may be hidden and shown again (pick) without ending
+		QEventLoop loop;
+		QObject::connect( &dialog, &QDialog::finished, &loop, &QEventLoop::quit );
+		dialog.setWindowModality( Qt::ApplicationModal );
+		dialog.show();
+		loop.exec();
+	}
+	XYWnd_pickPoint( nullptr );
+	CamWnd_pickEntity( nullptr );
+	if ( dialog.result() != QDialog::Accepted )
+		return;
+	visitor.m_visited.clear(); // the selection the views may have changed while picking
+	GlobalSelectionSystem().foreachSelected( visitor );
+
+	UndoableCommand undo( "entityAddOutput" );
 	for ( auto* entity : visitor.m_visited ) {
-		AppendOutputToStore(entity->addOutput("", ""));
+		AppendOutputToStore( entity->addOutput( outputCombo->currentText().trimmed().toLatin1().constData(),
+		                                        targetCombo->currentText().trimmed().toLatin1().constData(),
+		                                        inputCombo->currentText().trimmed().toLatin1().constData(),
+		                                        paramEdit->text().toLatin1().constData(),
+		                                        delaySpin->value(),
+		                                        onceCheck->isChecked() ? 1 : -1 ) );
 	}
 	UpdateOutputStore();
 }
 
 void EntityOutputs_RemoveItem(){
 	auto items = g_entoutputs_store->selectedItems();
+	UndoableCommand undo( "entityRemoveOutput" );
 	for (auto& _item : items) {
 		OutputTreeWidgetItem* item = static_cast<OutputTreeWidgetItem*>(_item);
 		item->m_output->parent().removeOutput(item->m_output);
@@ -1402,6 +2253,7 @@ void EntityOutputs_ItemChanged(QTreeWidgetItem *_item, int column){
 	auto uses = item->text(5);
 	const auto command = StringStream("entitySetOutput ", Quoted(qUtf8Printable(name)), " ", Quoted(qUtf8Printable(target)), " ", Quoted(qUtf8Printable(input)), " ", Quoted(qUtf8Printable(data)), " ", Quoted(qUtf8Printable(delay)), " ", Quoted(qUtf8Printable(uses)));
 	UndoableCommand undo(command);
+	item->m_output->parent().saveOutputs();
 	item->m_output->setName(qUtf8Printable(name));
 	item->m_output->setTarget(qUtf8Printable(target));
 	item->m_output->setInput(qUtf8Printable(input));
@@ -1412,6 +2264,9 @@ void EntityOutputs_ItemChanged(QTreeWidgetItem *_item, int column){
 
 void EntityInspector_destroyWindow(){
 	g_entityInspector_windowConstructed = false;
+	g_entinputs_store = nullptr;
+	g_attributeSearch = nullptr;
+	g_entityInspector_rawWidget = nullptr;
 	GlobalEntityAttributes_clear();
 }
 
@@ -1422,38 +2277,85 @@ QWidget* EntityInspector_constructWindow( QWidget* toplevel ){
 	splitter->installEventFilter( &g_pressedKeysFilter );
 
 	{
-		// class list
-		auto *tree = g_entityClassList = new QTreeWidget;
-		tree->setColumnCount( 1 );
-		tree->setSortingEnabled( true );
-		tree->sortByColumn( 0, Qt::SortOrder::AscendingOrder );
-		tree->setUniformRowHeights( true ); // optimization
-		tree->setHorizontalScrollBarPolicy( Qt::ScrollBarPolicy::ScrollBarAlwaysOff );
-		tree->setSizeAdjustPolicy( QAbstractScrollArea::SizeAdjustPolicy::AdjustToContents ); // scroll area will inherit column size
-		tree->header()->setStretchLastSection( false ); // non greedy column sizing
-		tree->header()->setSectionResizeMode( QHeaderView::ResizeMode::ResizeToContents ); // no text elision
-		tree->setHeaderHidden( true );
-		tree->setRootIsDecorated( false );
-		tree->setEditTriggers( QAbstractItemView::EditTrigger::NoEditTriggers );
-		tree->setAutoScroll( true );
-
-		QObject::connect( tree, &QTreeWidget::itemActivated, []( QTreeWidgetItem *item, int column ){
-			Scene_EntitySetClassname_Selected( item->text( 0 ).toLatin1().constData() );
-		} );
-		QObject::connect( tree, &QTreeWidget::currentItemChanged, EntityClassList_selection_changed );
-
-		splitter->addWidget( tree );
-	}
-	{
-		auto *text = g_entityClassComment = new QPlainTextEdit;
-		text->setReadOnly( true );
-		text->setUndoRedoEnabled( false );
-
-		splitter->addWidget( text );
-	}
-	{
-		auto *containerWidget = new QWidget; // Adding a QLayout to a QSplitter is not supported, use proxy widget
+		auto *containerWidget = new QWidget;
 		splitter->addWidget( containerWidget );
+		auto *vbox = new QVBoxLayout( containerWidget );
+		vbox->setContentsMargins( 0, 0, 0, 0 );
+		{
+			// class dropdown; editable to allow type-to-search in long lists
+			auto *combo = g_entityClassList = new QComboBox;
+			combo->setEditable( true );
+			combo->setInsertPolicy( QComboBox::InsertPolicy::NoInsert );
+			combo->setMaxVisibleItems( 30 );
+			combo->completer()->setCompletionMode( QCompleter::CompletionMode::PopupCompletion );
+			combo->completer()->setFilterMode( Qt::MatchFlag::MatchContains );
+			combo->view()->installEventFilter( &g_typingFilter );
+			combo->completer()->popup()->installEventFilter( &g_typingFilter );
+
+			QObject::connect( combo, &QComboBox::textActivated, []( const QString& text ){
+				if( !text.isEmpty() )
+					Scene_EntitySetClassname_Selected( text.toLatin1().constData() );
+			} );
+			QObject::connect( combo, &QComboBox::currentIndexChanged, EntityClassList_selection_changed );
+
+			auto *row = new QHBoxLayout;
+			row->addWidget( combo, 1 );
+			const auto toolButton = [row]( const char* icon, const char* tip ){
+				auto *b = new QToolButton;
+				b->setIcon( new_local_icon( icon ) );
+				b->setToolTip( tip );
+				b->setAutoRaise( true );
+				row->addWidget( b );
+				return b;
+			};
+			QObject::connect( toolButton( "class_picker.png", "Pick the class from a list with pictures" ), &QAbstractButton::clicked, EntityClass_pickDialog );
+			QObject::connect( toolButton( "copy.png", "Copy the selected entity's keys (not classname, origin, targetname)" ), &QAbstractButton::clicked, [](){
+				g_copiedKeyValues.clear();
+				for ( const auto& [key, value] : g_selectedKeyValues )
+					if ( !string_equal( key.c_str(), "classname" ) && !string_equal( key.c_str(), "origin" ) && !string_equal( key.c_str(), "targetname" )
+					  && !string_equal( key.c_str(), "hammerid" ) )
+						g_copiedKeyValues.emplace_back( key, value );
+				globalOutputStream() << g_copiedKeyValues.size() << " keys copied\n";
+			} );
+			QObject::connect( toolButton( "paste.png", "Set the copied keys on the selected entities" ), &QAbstractButton::clicked, [](){
+				if ( g_copiedKeyValues.empty() || GlobalSelectionSystem().countSelected() == 0 )
+					return;
+				UndoableCommand undo( "entityPasteKeyValues" );
+				for ( const auto& [key, value] : g_copiedKeyValues )
+					Scene_EntitySetKeyValue_Selected( key.c_str(), value.c_str() );
+				SceneChangeNotify();
+			} );
+			auto *descriptionButton = toolButton( "help.png", "Show the class description" );
+			descriptionButton->setCheckable( true );
+			auto *rawButton = toolButton( "raw_keys.png", "Show the raw key/value list (off: SmartEdit only)" );
+			rawButton->setCheckable( true );
+			vbox->addLayout( row );
+
+			auto *text = g_entityClassComment = new QPlainTextEdit;
+			text->setReadOnly( true );
+			text->setUndoRedoEnabled( false );
+			vbox->addWidget( text, 1 );
+			vbox->addStretch(); // keeps the class row at the top while the description is hidden
+
+			auto *rawWidget = new QWidget; // the raw list and its entries, the splitter's second part
+			g_entityInspector_rawWidget = rawWidget;
+			QObject::connect( descriptionButton, &QAbstractButton::toggled, [text]( bool on ){
+				g_entityInspector_showDescription = on;
+				text->setVisible( on );
+			} );
+			QObject::connect( rawButton, &QAbstractButton::toggled, [rawWidget]( bool on ){
+				g_entityInspector_showRaw = on;
+				rawWidget->setVisible( on );
+			} );
+			descriptionButton->setChecked( g_entityInspector_showDescription );
+			text->setVisible( g_entityInspector_showDescription );
+			rawButton->setChecked( g_entityInspector_showRaw );
+		}
+	}
+	{
+		auto *containerWidget = g_entityInspector_rawWidget;
+		splitter->addWidget( containerWidget );
+		containerWidget->setVisible( g_entityInspector_showRaw );
 		auto *vbox = new QVBoxLayout( containerWidget );
 		vbox->setContentsMargins( 0, 0, 0, 0 );
 		{
@@ -1570,11 +2472,22 @@ QWidget* EntityInspector_constructWindow( QWidget* toplevel ){
 			}
 		}
 	}
+	auto *tabs = new QTabWidget; // Properties, Outputs, Inputs
+	splitter->addWidget( tabs );
 	{
+		auto *page = new QWidget;
+		auto *pageBox = new QVBoxLayout( page );
+		pageBox->setContentsMargins( 0, 4, 0, 0 );
+		auto *search = g_attributeSearch = new QLineEdit;
+		search->setPlaceholderText( "Search keys" );
+		search->setClearButtonEnabled( true );
+		QObject::connect( search, &QLineEdit::textChanged, EntityInspector_filterAttributes );
+		pageBox->addWidget( search );
 		auto *scroll = new QScrollArea;
 		scroll->setHorizontalScrollBarPolicy( Qt::ScrollBarPolicy::ScrollBarAlwaysOff );
 		scroll->setWidgetResizable( true );
-		splitter->addWidget( scroll );
+		pageBox->addWidget( scroll, 1 );
+		tabs->addTab( page, "Properties" );
 
 		auto *containerWidget = new QWidget; // Adding a QLayout to a QScrollArea is not supported, use proxy widget
 		auto *vbox = new QVBoxLayout( containerWidget );
@@ -1586,7 +2499,16 @@ QWidget* EntityInspector_constructWindow( QWidget* toplevel ){
 		g_attributeBox->setColumnStretch( 1, 333 );
 		vbox->addLayout( g_attributeBox );
 
-		// spawnflags list
+		scroll->setWidget( containerWidget ); // widget's layout must be set b4 this!
+	}
+	{	// spawnflags: their own tab
+		auto *scroll = new QScrollArea;
+		scroll->setHorizontalScrollBarPolicy( Qt::ScrollBarPolicy::ScrollBarAlwaysOff );
+		scroll->setWidgetResizable( true );
+		tabs->addTab( scroll, "Spawnflags" );
+		auto *containerWidget = new QWidget;
+		auto *vbox = new QVBoxLayout( containerWidget );
+		vbox->setAlignment( Qt::AlignmentFlag::AlignTop );
 		for ( const auto& [key, value] : g_entityFlagFields ) {
 			auto* frame = g_entityFlags[key].groupBox = new QGroupBox( key.c_str() );
 			vbox->addWidget( frame );
@@ -1625,23 +2547,55 @@ QWidget* EntityInspector_constructWindow( QWidget* toplevel ){
 
 		QObject::connect( tree, &QTreeWidget::itemChanged, EntityOutputs_ItemChanged );
 
-		splitter->addWidget( tree );
+		auto *outputsPage = new QWidget;
+		auto *outputsBox = new QVBoxLayout( outputsPage );
+		outputsBox->setContentsMargins( 0, 4, 0, 0 );
+		outputsBox->addWidget( tree, 1 );
+		tabs->addTab( outputsPage, "Outputs" );
 
 		// add/remove buttons
 		auto *parent = new QWidget;
 		auto *hbox = new QHBoxLayout(parent);
 		hbox->setContentsMargins( 0, 0, 0, 0 );
 		{
-			auto *b = new QPushButton( "Add Output" );
+			auto *b = new QToolButton;
+			b->setIcon( new_local_icon( "plus.png" ) );
+			b->setToolTip( "Add Output" );
+			b->setAutoRaise( true );
 			hbox->addWidget( b );
 			QObject::connect( b, &QAbstractButton::clicked, EntityOutputs_AddItem );
 		}
 		{
-			auto *b = new QPushButton( "Delete Selected Outputs" );
+			auto *b = new QToolButton;
+			b->setIcon( new_local_icon( "delete.png" ) );
+			b->setToolTip( "Delete Selected Outputs" );
+			b->setAutoRaise( true );
 			hbox->addWidget( b );
 			QObject::connect( b, &QAbstractButton::clicked, EntityOutputs_RemoveItem );
 		}
-		splitter->addWidget( parent );
+		hbox->addStretch();
+		outputsBox->addWidget( parent );
+
+		// inputs: who fires this entity; double click selects the sender
+		auto *inputs = g_entinputs_store = new QTreeWidget;
+		inputs->setColumnCount( 6 );
+		inputs->setUniformRowHeights( true );
+		inputs->setRootIsDecorated( false );
+		inputs->setHeaderLabels( QStringList() << "Source" << "Output" << "Input" << "Parameter" << "Delay" << "Uses" );
+		inputs->header()->setSectionResizeMode( 0, QHeaderView::ResizeMode::ResizeToContents );
+		inputs->setToolTip( "Outputs of other entities that target this one. Double click selects the source." );
+		QObject::connect( inputs, &QTreeWidget::itemDoubleClicked, []( QTreeWidgetItem* item ){
+			auto *wanted = reinterpret_cast<Entity*>( item->data( 0, Qt::ItemDataRole::UserRole ).value<quintptr>() );
+			QTimer::singleShot( 0, [wanted](){ // the selection change rebuilds this list
+				Scene_forEachEntity( [&]( scene::Instance& instance ){
+					if ( Node_getEntity( instance.path().top() ) == wanted ) {
+						GlobalSelectionSystem().setSelectedAll( false );
+						Instance_setSelected( instance, true );
+					}
+				} );
+			} );
+		} );
+		tabs->addTab( inputs, "Inputs" );
 	}
 
 	g_entityInspector_windowConstructed = true;
@@ -1654,7 +2608,7 @@ QWidget* EntityInspector_constructWindow( QWidget* toplevel ){
 
 	splitter->setChildrenCollapsible( false );
 
-	g_guiSettings.addSplitter( splitter, "EntityInspector/splitter", { 55, 175, 255, 255 } );
+	g_guiSettings.addSplitter( splitter, "EntityInspector/splitter3", { 140, 200, 560 } );
 
 	return splitter;
 }
@@ -1688,6 +2642,9 @@ EntityInspector g_EntityInspector;
 #include "stringio.h"
 
 void EntityInspector_construct(){
+	GlobalPreferenceSystem().registerPreference( "EntityInspectorDescription", BoolImportStringCaller( g_entityInspector_showDescription ), BoolExportStringCaller( g_entityInspector_showDescription ) );
+	GlobalPreferenceSystem().registerPreference( "EntityInspectorRaw", BoolImportStringCaller( g_entityInspector_showRaw ), BoolExportStringCaller( g_entityInspector_showRaw ) );
+	GlobalPreferenceSystem().registerPreference( "EntityInspectorPropertyGrid", BoolImportStringCaller( g_entityInspector_propertyGrid ), BoolExportStringCaller( g_entityInspector_propertyGrid ) );
 	GlobalEntityClassManager().attach( g_EntityInspector );
 }
 

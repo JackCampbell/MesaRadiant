@@ -38,6 +38,7 @@ public:
 		ePrimitive = 1 << 1,
 		ePrimitiveWire = 1 << 2, //always draw wire for primitives
 		eFaceWire = 1 << 3,	//wire for selected faces
+		eOutline = 1 << 4,	//a selected entity with a model: the camera may outline it instead
 	};
 
 	enum EStyle

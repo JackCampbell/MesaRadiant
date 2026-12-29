@@ -20,6 +20,9 @@
  */
 
 #include "filters.h"
+#include "mainframe.h"
+#include "stringio.h"
+#include "string/string.h"
 
 #include "debugging/debugging.h"
 
@@ -42,8 +45,71 @@ struct filters_globals_t
 
 filters_globals_t g_filters_globals;
 
+bool GameView_active(){ // renderstate.cpp: the full water render
+	return ( g_filters_globals.exclude & EXCLUDE_GAMEVIEW ) != 0;
+}
+
 inline bool filter_active( int mask ){
-	return ( g_filters_globals.exclude & mask ) > 0;
+	return mask == EXCLUDE_CUSTOM || ( g_filters_globals.exclude & mask ) > 0;
+}
+
+// ---- user filters (View > Filter > Filters...) ----
+#include <QRegularExpression>
+#include <QDialog>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QCheckBox>
+#include <QTableWidget>
+#include <QHeaderView>
+#include <QComboBox>
+#include <QPushButton>
+#include <QDialogButtonBox>
+#include <QLabel>
+#include <QMenu>
+
+struct CustomFilter
+{
+	bool on = true;
+	bool material = true; // else entity classname
+	QString name, pattern;
+	QRegularExpression re;
+};
+std::vector<CustomFilter> g_customFilters;
+CopiedString g_customFiltersPref; // "on|m|name|pattern;..."
+
+static void CustomFilters_parse(){
+	g_customFilters.clear();
+	for ( const QString& item : QString( g_customFiltersPref.c_str() ).split( ';', Qt::SkipEmptyParts ) ) {
+		const QStringList f = item.split( '|' );
+		if ( f.size() != 4 )
+			continue;
+		auto& c = g_customFilters.emplace_back();
+		c.on = f[0] == "1";
+		c.material = f[1] != "c";
+		c.name = f[2];
+		c.pattern = f[3];
+		c.re = QRegularExpression( QRegularExpression::wildcardToRegularExpression( f[3], QRegularExpression::UnanchoredWildcardConversion ).prepend( '^' ).append( '$' ),
+		                           QRegularExpression::CaseInsensitiveOption );
+	}
+}
+
+static bool CustomFilters_match( const char* name, bool material ){
+	for ( const auto& c : g_customFilters )
+		if ( c.on && c.material == material && !c.pattern.isEmpty() && c.re.match( name ).hasMatch() )
+			return true;
+	return false;
+}
+bool CustomFilters_matchMaterial( const char* shader ){
+	if ( g_customFilters.empty() )
+		return false;
+	if ( string_equal_prefix_nocase( shader, "materials/" ) )
+		shader += 10;
+	return CustomFilters_match( shader, true );
+}
+bool CustomFilters_matchClass( const char* classname ){
+	return !g_customFilters.empty() && CustomFilters_match( classname, false );
 }
 
 class FilterWrapper
@@ -157,7 +223,97 @@ void ResetFilters(){
 	}
 }
 
+static QMenu* g_filterMenu = nullptr;
+void PerformFiltering();
+
+// built-in filters as check boxes (they mirror the Filter menu), user filters in an editable table
+static void Filters_dialog(){
+	QDialog dialog( MainFrame_getWindow(), Qt::Dialog | Qt::WindowCloseButtonHint );
+	dialog.setWindowTitle( "Filters" );
+	auto *layout = new QVBoxLayout( &dialog );
+
+	std::vector<std::pair<QAction*, QCheckBox*>> builtIn;
+	if ( g_filterMenu != nullptr ) {
+		auto *group = new QGroupBox( "Built-in filters (checked = hidden)" );
+		auto *grid = new QGridLayout( group );
+		for ( QAction* action : g_filterMenu->actions() )
+			if ( action->isCheckable() ) {
+				auto *box = new QCheckBox( action->text().remove( '&' ) );
+				box->setChecked( action->isChecked() );
+				grid->addWidget( box, int( builtIn.size() ) / 4, int( builtIn.size() ) % 4 );
+				builtIn.emplace_back( action, box );
+			}
+		layout->addWidget( group );
+	}
+
+	auto *group = new QGroupBox( "Custom filters: * and ? wildcards; materials without \"materials/\", e.g. nature/blend* or prop_*" );
+	auto *box = new QVBoxLayout( group );
+	auto *table = new QTableWidget( 0, 4 );
+	table->setHorizontalHeaderLabels( { "Hide", "Name", "Type", "Pattern" } );
+	table->horizontalHeader()->setStretchLastSection( true );
+	table->verticalHeader()->hide();
+	const auto addRow = [table]( const CustomFilter& c ){
+		const int row = table->rowCount();
+		table->insertRow( row );
+		auto *on = new QTableWidgetItem;
+		on->setFlags( Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable );
+		on->setCheckState( c.on ? Qt::Checked : Qt::Unchecked );
+		table->setItem( row, 0, on );
+		table->setItem( row, 1, new QTableWidgetItem( c.name ) );
+		auto *type = new QComboBox;
+		type->addItems( { "Material", "Entity class" } );
+		type->setCurrentIndex( c.material ? 0 : 1 );
+		table->setCellWidget( row, 2, type );
+		table->setItem( row, 3, new QTableWidgetItem( c.pattern ) );
+	};
+	for ( const auto& c : g_customFilters )
+		addRow( c );
+	box->addWidget( table );
+	auto *buttons = new QHBoxLayout;
+	auto *add = new QPushButton( "Add" );
+	auto *remove = new QPushButton( "Remove" );
+	buttons->addWidget( add );
+	buttons->addWidget( remove );
+	buttons->addStretch();
+	box->addLayout( buttons );
+	QObject::connect( add, &QPushButton::clicked, [&]{
+		CustomFilter c;
+		c.name = "New filter";
+		addRow( c );
+		table->editItem( table->item( table->rowCount() - 1, 3 ) );
+	} );
+	QObject::connect( remove, &QPushButton::clicked, [table]{
+		if ( table->currentRow() >= 0 )
+			table->removeRow( table->currentRow() );
+	} );
+	layout->addWidget( group );
+
+	auto *ok = new QDialogButtonBox( QDialogButtonBox::Ok | QDialogButtonBox::Cancel );
+	QObject::connect( ok, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
+	QObject::connect( ok, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
+	layout->addWidget( ok );
+	dialog.resize( 760, 560 );
+
+	if ( dialog.exec() != QDialog::Accepted )
+		return;
+	const auto clean = []( QString s ){ return s.remove( '|' ).remove( ';' ).trimmed(); };
+	QStringList items;
+	for ( int row = 0; row < table->rowCount(); ++row )
+		items << QString( "%1|%2|%3|%4" ).arg( table->item( row, 0 )->checkState() == Qt::Checked ? "1" : "0",
+		                                       static_cast<QComboBox*>( table->cellWidget( row, 2 ) )->currentIndex() == 0 ? "m" : "c",
+		                                       clean( table->item( row, 1 )->text() ), clean( table->item( row, 3 )->text() ) );
+	g_customFiltersPref = items.join( ';' ).toLatin1().constData();
+	CustomFilters_parse();
+	for ( auto [ action, check ] : builtIn ) // toggling a built-in one filters too
+		if ( check->isChecked() != action->isChecked() )
+			action->trigger();
+	PerformFiltering();
+}
+
 void Filters_constructMenu( QMenu* menu ){
+	g_filterMenu = menu;
+	create_menu_item_with_mnemonic( menu, "Filters...", "FiltersDialog" );
+	menu->addSeparator();
 	create_check_menu_item_with_mnemonic( menu, "World", "FilterWorldBrushes" );
 	create_check_menu_item_with_mnemonic( menu, "Entities", "FilterEntities" );
 	if ( g_pGameDescription->mGameType == "doom3" ) {
@@ -172,6 +328,8 @@ void Filters_constructMenu( QMenu* menu ){
 		create_check_menu_item_with_mnemonic( menu, "Liquids", "FilterLiquids" );
 	}
 	create_check_menu_item_with_mnemonic( menu, "Caulk", "FilterCaulk" );
+	create_check_menu_item_with_mnemonic( menu, "Nodraw", "FilterNodraw" );
+	create_check_menu_item_with_mnemonic( menu, "Invisible", "FilterInvisible" );
 	create_check_menu_item_with_mnemonic( menu, "Clips", "FilterClips" );
 	create_check_menu_item_with_mnemonic( menu, "Paths", "FilterPaths" );
 	if ( g_pGameDescription->mGameType != "doom3" ) {
@@ -206,6 +364,9 @@ void Filters_constructMenu( QMenu* menu ){
 
 void ConstructFilters(){
 	GlobalPreferenceSystem().registerPreference( "SI_Exclude", SizeImportStringCaller( g_filters_globals.exclude ), SizeExportStringCaller( g_filters_globals.exclude ) );
+	GlobalPreferenceSystem().registerPreference( "SI_CustomFilters", CopiedStringImportStringCaller( g_customFiltersPref ), CopiedStringExportStringCaller( g_customFiltersPref ) );
+	CustomFilters_parse();
+	GlobalCommands_insert( "FiltersDialog", makeCallbackF( Filters_dialog ) );
 
 	GlobalCommands_insert( "InvertFilters", makeCallbackF( InvertFilters ) );
 	GlobalCommands_insert( "ResetFilters", makeCallbackF( ResetFilters ) );
@@ -222,6 +383,8 @@ void ConstructFilters(){
 	add_filter_command( EXCLUDE_TRANSLUCENT, "FilterTranslucent", QKeySequence( "Alt+4" ) );
 	add_filter_command( EXCLUDE_LIQUIDS, "FilterLiquids", QKeySequence( "Alt+5" ) );
 	add_filter_command( EXCLUDE_CAULK, "FilterCaulk", QKeySequence( "Alt+6" ) );
+	add_filter_command( EXCLUDE_NODRAW, "FilterNodraw" );
+	add_filter_command( EXCLUDE_INVISIBLE, "FilterInvisible" );
 	add_filter_command( EXCLUDE_CLIP, "FilterClips", QKeySequence( "Alt+7" ) );
 	add_filter_command( EXCLUDE_PATHS, "FilterPaths", QKeySequence( "Alt+8" ) );
 	if ( g_pGameDescription->mGameType != "doom3" ) {
@@ -244,6 +407,7 @@ void ConstructFilters(){
 	add_filter_command( EXCLUDE_FUNC_GROUPS, "FilterFuncGroups" );
 	add_filter_command( EXCLUDE_POINT_ENT, "FilterPointEntities" );
 	add_filter_command( EXCLUDE_SKY, "FilterSky" );
+	add_filter_command( EXCLUDE_GAMEVIEW, "FilterGameView", QKeySequence( "Ctrl+Shift+G" ) );
 
 	PerformFiltering();
 }

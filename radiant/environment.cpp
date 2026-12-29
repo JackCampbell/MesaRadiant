@@ -198,7 +198,7 @@ CopiedString g_openMapByCmd;
 
 void cmdMap(){
 	for ( int i = 1; i < g_argc; ++i )
-		if( path_extension_is( g_argv[i], "map" ) ){
+		if( path_extension_is( g_argv[i], "map" ) || path_extension_is( g_argv[i], "vmf" ) ){
 			g_openMapByCmd = StringStream( PathCleaned( g_argv[i] ) );
 			return;
 		}
@@ -260,7 +260,7 @@ void environment_init( int argc, char* argv[] ){
 	}
 
 	if ( !portable_app_setup() ) {
-		home_path = StringStream( DirectoryCleaned( qPrintable( QDir::homePath() ) ), ".wiferadiant/" );
+		home_path = StringStream( DirectoryCleaned( qPrintable( QDir::homePath() ) ), ".cradiant/" );
 		Q_mkdir( home_path.c_str() );
 	}
 	gamedetect();
@@ -295,7 +295,7 @@ void environment_init( int argc, char* argv[] ){
 		{
 			home << PathCleaned( appdata );
 		}
-		home << "/WifeRadiantSettings/";
+		home << "/CRadiantSettings/";
 		Q_mkdir( home );
 		home_path = home;
 	}

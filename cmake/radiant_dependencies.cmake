@@ -32,6 +32,7 @@ FetchContent_Declare(
 	sourcepp
 	GIT_REPOSITORY https://github.com/craftablescience/sourcepp.git
 	GIT_TAG "v2026.11.1"
+	PATCH_COMMAND ${CMAKE_COMMAND} -P ${PROJECT_SOURCE_DIR}/cmake/patches/sourcepp.cmake
 	EXCLUDE_FROM_ALL
 	GIT_SHALLOW TRUE
 	GIT_PROGRESS TRUE

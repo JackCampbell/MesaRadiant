@@ -20,6 +20,8 @@
  */
 
 #include "renderstate.h"
+#include "iselection.h"
+#include <chrono>
 
 #include "debugging/debugging.h"
 
@@ -202,19 +204,6 @@ void GLSLProgram_link( GLuint program ){
 	ASSERT_MESSAGE( linked, "program link failed" );
 }
 
-void GLSLProgram_validate( GLuint program ){
-	gl().glValidateProgram( program );
-
-	GLint validated = false;
-	gl().glGetProgramiv( program, GL_VALIDATE_STATUS, &validated );
-
-	if ( !validated ) {
-		printProgramLog( program );
-	}
-
-	ASSERT_MESSAGE( validated, "program validation failed" );
-}
-
 bool g_bumpGLSLPass_enabled = false;
 bool g_depthfillPass_enabled = false;
 
@@ -244,7 +233,6 @@ public:
 		}
 
 		GLSLProgram_link( m_program );
-		GLSLProgram_validate( m_program );
 
 		gl().glUseProgram( m_program );
 
@@ -349,7 +337,6 @@ public:
 		}
 
 		GLSLProgram_link( m_program );
-		GLSLProgram_validate( m_program );
 
 		GlobalOpenGL_debugAssertNoErrors();
 	}
@@ -397,7 +384,6 @@ public:
 		}
 
 		GLSLProgram_link( m_program );
-		GLSLProgram_validate( m_program );
 
 		gl().glUseProgram( m_program );
 
@@ -524,6 +510,10 @@ void OpenGLState_constructDefault( OpenGLState& state ){
 
 
 
+// the renderable being added is selected (the 3D view's CamRenderer sets it): its moving materials play
+bool g_materialsPlaying = false;
+GLuint g_waterFresnel = 0; // Water_fresnelTexture
+
 /// \brief A container of Renderable references.
 /// May contain the same Renderable multiple times, with different transforms.
 class OpenGLStateBucket
@@ -534,6 +524,7 @@ public:
 		const Matrix4* m_transform;
 		const OpenGLRenderable *m_renderable;
 		const RendererLight* m_light;
+		bool m_playing = g_materialsPlaying;
 
 		RenderTransform( const OpenGLRenderable& renderable, const Matrix4& transform, const RendererLight* light )
 			: m_transform( &transform ), m_renderable( &renderable ), m_light( light ){
@@ -802,6 +793,534 @@ public:
 	}
 };
 
+struct FogPreview
+{
+	bool enabled = false;
+	Vector4 colour;
+	float start = 0, end = 0, maxDensity = 1, farZ = 0;
+} g_fogPreview;
+unsigned g_fogPreviewFrame = 0;
+
+#include <QOpenGLExtraFunctions>
+#include <QOpenGLContext>
+// a GLSL program of these sources; 0 if it doesn't compile or link (the log goes to the console)
+static GLuint GLSL_build( const char* vertex, const char* fragment ){
+	const auto compile = []( GLenum type, const char* source ) -> GLuint {
+		const GLuint shader = gl().glCreateShader( type );
+		gl().glShaderSource( shader, 1, &source, nullptr );
+		gl().glCompileShader( shader );
+		GLint ok = 0;
+		gl().glGetShaderiv( shader, GL_COMPILE_STATUS, &ok );
+		if ( !ok )
+			printShaderLog( shader );
+		return ok ? shader : 0;
+	};
+	const GLuint vp = compile( GL_VERTEX_SHADER, vertex ), fp = compile( GL_FRAGMENT_SHADER, fragment );
+	if ( vp == 0 || fp == 0 )
+		return 0;
+	const GLuint program = gl().glCreateProgram();
+	gl().glAttachShader( program, vp );
+	gl().glAttachShader( program, fp );
+	gl().glDeleteShader( vp );
+	gl().glDeleteShader( fp );
+	gl().glLinkProgram( program );
+	GLint linked = 0;
+	gl().glGetProgramiv( program, GL_LINK_STATUS, &linked );
+	if ( !linked )
+		printProgramLog( program );
+	return linked ? program : 0;
+}
+
+// the view's depth or colour copied into a texture of ours by a blit: the view multisamples, which glCopyTexSubImage2D
+// can't read, and the blit needs the view's own format, found by trying the likely ones
+class ScreenCopy
+{
+	std::vector<GLenum> m_formats;
+	GLenum m_attachment;
+	GLuint m_texture = 0, m_fbo = 0;
+	std::size_t m_formatIndex = 0;
+	GLenum m_format = 0;
+	GLint m_size[2] = { 0, 0 };
+	bool m_failed = false;
+public:
+	ScreenCopy( std::initializer_list<GLenum> formats, GLenum attachment ) : m_formats( formats ), m_attachment( attachment ){
+	}
+	GLuint texture() const {
+		return m_texture;
+	}
+	// copies the viewport, bound on the active texture unit; false: no format matched (from then on too)
+	bool copy( const GLint viewport[4] ){
+		if ( m_failed )
+			return false;
+		const bool depth = m_attachment == GL_DEPTH_ATTACHMENT;
+		if ( m_texture == 0 )
+			gl().glGenTextures( 1, &m_texture );
+		gl().glBindTexture( GL_TEXTURE_2D, m_texture );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, depth ? GL_NEAREST : GL_LINEAR );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, depth ? GL_NEAREST : GL_LINEAR );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+		gl().glTexParameteri( GL_TEXTURE_2D, 0x884C /* GL_TEXTURE_COMPARE_MODE */, GL_NONE );
+		QOpenGLExtraFunctions& fx = *QOpenGLContext::currentContext()->extraFunctions();
+		GLint viewFbo = 0;
+		gl().glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &viewFbo );
+		if ( m_fbo == 0 )
+			fx.glGenFramebuffers( 1, &m_fbo );
+		bool copied = false;
+		for ( std::size_t tries = 0; tries < m_formats.size() && !copied; ++tries ) {
+			if ( m_size[0] != viewport[2] || m_size[1] != viewport[3] || m_format != m_formats[m_formatIndex] ) {
+				m_format = m_formats[m_formatIndex];
+				m_size[0] = viewport[2], m_size[1] = viewport[3];
+				gl().glTexImage2D( GL_TEXTURE_2D, 0, m_format, m_size[0], m_size[1], 0,
+				                   !depth ? GL_RGBA : m_format == 0x88F0 ? 0x84F9 /* GL_DEPTH_STENCIL */ : GL_DEPTH_COMPONENT,
+				                   !depth ? GL_UNSIGNED_BYTE : m_format == 0x88F0 ? 0x84FA /* GL_UNSIGNED_INT_24_8 */ : GL_FLOAT, nullptr );
+				fx.glBindFramebuffer( GL_FRAMEBUFFER, m_fbo );
+				fx.glFramebufferTexture2D( GL_FRAMEBUFFER, m_attachment, GL_TEXTURE_2D, m_texture, 0 );
+				gl().glDrawBuffer( depth ? GL_NONE : m_attachment );
+				gl().glReadBuffer( depth ? GL_NONE : m_attachment );
+			}
+			fx.glBindFramebuffer( GL_READ_FRAMEBUFFER, viewFbo );
+			fx.glBindFramebuffer( GL_DRAW_FRAMEBUFFER, m_fbo );
+			fx.glBlitFramebuffer( viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3],
+			                      0, 0, viewport[2], viewport[3], depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT, GL_NEAREST );
+			copied = gl().glGetError() == GL_NO_ERROR;
+			if ( !copied )
+				m_formatIndex = ( m_formatIndex + 1 ) % m_formats.size();
+		}
+		fx.glBindFramebuffer( GL_FRAMEBUFFER, viewFbo );
+		m_failed = !copied;
+		return copied;
+	}
+};
+constexpr std::initializer_list<GLenum> c_depthFormats = { 0x8CAC /* 32F */, 0x81A7 /* 32 */, 0x88F0 /* 24_8 */, 0x81A6 /* 24 */ };
+
+// the fog preview per pixel: after the frame its depth buffer is read back and the fog blended over by each pixel's
+// depth as Source's range fog has it: min( maxdensity, ( depth - start ) / ( end - start ) ), full past farz; GL's own
+// fog, per vertex on macOS, only if this can't be built
+class FogPass
+{
+	GLuint m_program = 0;
+	ScreenCopy m_depth{ c_depthFormats, GL_DEPTH_ATTACHMENT };
+	GLint u_colour = -1, u_range = -1, u_viewport = -1, u_density = -1;
+	bool m_failed = false;
+	bool build(){
+		m_program = GLSL_build( "void main(){ gl_Position = gl_Vertex; }",
+			"uniform sampler2D u_depth; uniform vec3 u_colour; uniform vec2 u_range; uniform vec2 u_density; uniform vec4 u_viewport;\n"
+			"void main(){\n"
+			"  vec2 uv = ( gl_FragCoord.xy - u_viewport.xy ) / u_viewport.zw;\n"
+			"  float d = texture2D( u_depth, uv ).r;\n"
+			"  if ( d >= 1.0 ) discard;\n" // nothing drawn there: the clear colour, already the fog's
+			"  vec4 p = gl_ProjectionMatrixInverse * vec4( uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0 );\n"
+			"  float depth = -p.z / p.w;\n" // along the view, as the game's projected z
+			"  float fog = clamp( min( u_density.x, ( depth - u_range.x ) / max( u_range.y - u_range.x, 1.0 ) ), 0.0, 1.0 );\n"
+			"  gl_FragColor = vec4( u_colour, u_density.y > 0.0 && depth > u_density.y ? 1.0 : fog );\n"
+			"}\n" );
+		if ( m_program == 0 )
+			return false;
+		u_colour = gl().glGetUniformLocation( m_program, "u_colour" );
+		u_range = gl().glGetUniformLocation( m_program, "u_range" );
+		u_viewport = gl().glGetUniformLocation( m_program, "u_viewport" );
+		u_density = gl().glGetUniformLocation( m_program, "u_density" );
+		return true;
+	}
+public:
+	bool usable(){
+		if ( m_program == 0 && !m_failed )
+			m_failed = !build();
+		return !m_failed;
+	}
+	void draw( const Vector4& colour, float start, float end, float maxDensity, float farZ ){
+		if ( !usable() )
+			return;
+		GLint viewport[4];
+		gl().glGetIntegerv( GL_VIEWPORT, viewport );
+		gl().glPushAttrib( GL_ALL_ATTRIB_BITS );
+		gl().glActiveTexture( GL_TEXTURE0 );
+		if ( !m_depth.copy( viewport ) ) { // GL's own fog from the next frame on
+			m_failed = true;
+			gl().glPopAttrib();
+			return;
+		}
+		gl().glDisable( GL_DEPTH_TEST );
+		gl().glDepthMask( GL_FALSE );
+		gl().glDisable( GL_CULL_FACE );
+		gl().glDisable( GL_FOG );
+		gl().glDisable( GL_ALPHA_TEST );
+		gl().glEnable( GL_BLEND );
+		gl().glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+		gl().glUseProgram( m_program );
+		gl().glUniform3f( u_colour, colour.x(), colour.y(), colour.z() );
+		gl().glUniform2f( u_range, start, end );
+		gl().glUniform2f( u_density, maxDensity, farZ );
+		gl().glUniform4f( u_viewport, viewport[0], viewport[1], viewport[2], viewport[3] );
+		gl().glBegin( GL_QUADS );
+		gl().glVertex2f( -1, -1 );
+		gl().glVertex2f( 1, -1 );
+		gl().glVertex2f( 1, 1 );
+		gl().glVertex2f( -1, 1 );
+		gl().glEnd();
+		gl().glUseProgram( 0 );
+		gl().glPopAttrib();
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+} g_fogPass;
+
+// Source water per pixel, its base pass's program (OpenGLShader::construct): the view drawn so far (copied when the
+// frame's first water is drawn) refracted by its $normalmap times $refractamount and tinted by $refracttint, fogged to its
+// $fogcolor (times the ripples' shade, unit 0) by the depth of water under the pixel; over that the map's sky
+// (tools/toolsskybox's cube) mirrored about the rippled normal, times $reflecttint, by Source's Fresnel term
+// ponytail: the sky only, no planar mirror of the scene (Source renders the view reflected about the water for that); the
+// normal map's frame 0 while an animated one's shade plays; a failed screen copy leaves the plain tinted ripples, without
+// the Fresnel pass, from then on
+class WaterProgram final : public GLProgram
+{
+	GLuint m_program = 0, m_sky = 0;
+	ScreenCopy m_colour{ { 0x8058 /* RGBA8 */, 0x8051 /* RGB8 */, 0x8C43 /* SRGB8_ALPHA8 */ }, GL_COLOR_ATTACHMENT0 };
+	ScreenCopy m_depth{ c_depthFormats, GL_DEPTH_ATTACHMENT };
+	bool m_failed = false, m_copied = false, m_hasDepth = false, m_on = false;
+	GLint u_viewport = -1, u_viewer = -1, u_refraction = -1, u_reflection = -1, u_fog = -1, u_has = -1;
+	bool build(){
+		m_program = GLSL_build(
+			"varying vec3 v_world, v_eye;\n"
+			"void main(){\n"
+			"  v_world = gl_Vertex.xyz;\n" // brush faces are in world space
+			"  v_eye = ( gl_ModelViewMatrix * gl_Vertex ).xyz;\n"
+			"  gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n"
+			"  gl_FrontColor = gl_Color;\n"
+			"  gl_Position = ftransform();\n"
+			"}\n",
+			"uniform sampler2D u_shade, u_normal, u_screen, u_depth; uniform samplerCube u_sky;\n"
+			"uniform vec4 u_viewport, u_refraction; uniform vec3 u_viewer, u_reflection; uniform vec2 u_fog, u_has;\n"
+			"varying vec3 v_world, v_eye;\n"
+			"void main(){\n"
+			"  vec2 uv = gl_TexCoord[0].xy;\n"
+			"  vec3 n = texture2D( u_normal, uv ).xyz * 2.0 - 1.0;\n"
+			// the face's frame from the screen derivatives: its normal toward the eye, its tangents along its uv
+			"  vec3 dp1 = dFdx( v_world ), dp2 = dFdy( v_world );\n"
+			"  vec2 duv1 = dFdx( uv ), duv2 = dFdy( uv );\n"
+			"  vec3 V = normalize( u_viewer - v_world );\n"
+			"  vec3 N = normalize( cross( dp1, dp2 ) );\n"
+			"  if ( dot( N, V ) < 0.0 ) N = -N;\n"
+			"  vec3 t = cross( dp2, N ) * duv1.x + cross( N, dp1 ) * duv2.x, b = cross( dp2, N ) * duv1.y + cross( N, dp1 ) * duv2.y;\n"
+			"  float s = inversesqrt( max( max( dot( t, t ), dot( b, b ) ), 1e-20 ) );\n"
+			"  vec3 R = normalize( ( t * n.x + b * n.y ) * s + N * n.z );\n"
+			// the water under the pixel: the depth behind it less the surface's, along the view ray; 64 units unknown
+			"  vec2 screen = ( gl_FragCoord.xy - u_viewport.xy ) / u_viewport.zw;\n"
+			"  float depth = 64.0;\n"
+			"  if ( u_has.x > 0.0 ) {\n"
+			"    float d = texture2D( u_depth, screen ).r;\n"
+			"    vec4 p = gl_ProjectionMatrixInverse * vec4( screen * 2.0 - 1.0, d * 2.0 - 1.0, 1.0 );\n"
+			"    depth = d >= 1.0 ? 1e6 : ( v_eye.z - p.z / p.w ) * length( v_eye ) / -v_eye.z;\n"
+			"  }\n"
+			"  float fog = clamp( ( depth - u_fog.x ) / max( u_fog.y - u_fog.x, 0.001 ), 0.0, 1.0 );\n"
+			"  vec3 refraction = texture2D( u_screen, screen + n.xy * u_refraction.w * fog ).rgb * u_refraction.rgb;\n"
+			// at least a third fog: clear shallow water stays visible to edit
+			"  refraction = mix( refraction, gl_Color.rgb * texture2D( u_shade, uv ).rgb, max( fog, 0.35 ) );\n"
+			"  vec3 r = reflect( -V, R );\n"
+			"  vec3 reflection = u_reflection * ( u_has.y > 0.0 ? textureCube( u_sky, vec3( -r.y, r.z, r.x ) ).rgb : vec3( 0.75 ) );\n"
+			"  float fresnel = pow( 1.0 - clamp( dot( V, R ), 0.0, 1.0 ), 5.0 ) * clamp( ( fog - 0.05 ) * 20.0, 0.0, 1.0 );\n"
+			"  gl_FragColor = vec4( mix( refraction, reflection, fresnel ), 1.0 );\n"
+			"}\n" );
+		if ( m_program == 0 )
+			return false;
+		gl().glUseProgram( m_program );
+		const char* samplers[] = { "u_shade", "u_normal", "", "", "", "u_screen", "u_depth", "u_sky" }; // by unit
+		for ( GLint unit = 0; unit < 8; ++unit )
+			if ( *samplers[unit] != '\0' )
+				gl().glUniform1i( gl().glGetUniformLocation( m_program, samplers[unit] ), unit );
+		gl().glUseProgram( 0 );
+		u_viewport = gl().glGetUniformLocation( m_program, "u_viewport" );
+		u_viewer = gl().glGetUniformLocation( m_program, "u_viewer" );
+		u_refraction = gl().glGetUniformLocation( m_program, "u_refraction" );
+		u_reflection = gl().glGetUniformLocation( m_program, "u_reflection" );
+		u_fog = gl().glGetUniformLocation( m_program, "u_fog" );
+		u_has = gl().glGetUniformLocation( m_program, "u_has" );
+		return true;
+	}
+	// units 5-7 are the screen copies' and the sky's while on; no state uses them, they're left empty for the next
+	static void bindExtra( GLuint screen, GLuint depth, GLuint sky ){
+		gl().glActiveTexture( GL_TEXTURE5 );
+		gl().glBindTexture( GL_TEXTURE_2D, screen );
+		gl().glActiveTexture( GL_TEXTURE6 );
+		gl().glBindTexture( GL_TEXTURE_2D, depth );
+		gl().glActiveTexture( GL_TEXTURE7 );
+		gl().glBindTexture( GL_TEXTURE_CUBE_MAP, sky );
+		gl().glActiveTexture( GL_TEXTURE0 );
+	}
+public:
+	bool usable(){
+		if ( m_program == 0 && !m_failed )
+			m_failed = !build();
+		return !m_failed;
+	}
+	// a new frame: the view is copied again for its first water
+	void frame(){
+		m_copied = false;
+		m_sky = 0;
+	}
+	// the sky faces' cube, what the water reflects (their states sort before it)
+	void sky( GLuint cube ){
+		if ( cube != 0 )
+			m_sky = cube;
+	}
+	void enable() override {
+		if ( m_failed )
+			return;
+		GLint viewport[4];
+		gl().glGetIntegerv( GL_VIEWPORT, viewport );
+		if ( !m_copied ) {
+			m_copied = true;
+			gl().glActiveTexture( GL_TEXTURE5 );
+			m_failed = !m_colour.copy( viewport );
+			gl().glActiveTexture( GL_TEXTURE6 );
+			m_hasDepth = !m_failed && m_depth.copy( viewport );
+			if ( m_failed ) {
+				bindExtra( 0, 0, 0 );
+				return;
+			}
+		}
+		bindExtra( m_colour.texture(), m_hasDepth ? m_depth.texture() : 0, m_sky );
+		gl().glUseProgram( m_program );
+		gl().glUniform4f( u_viewport, viewport[0], viewport[1], viewport[2], viewport[3] );
+		gl().glUniform2f( u_has, m_hasDepth, m_sky != 0 );
+		m_on = true;
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+	void disable() override {
+		if ( !m_on )
+			return;
+		gl().glUseProgram( 0 );
+		bindExtra( 0, 0, 0 );
+		m_on = false;
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+	void setParameters( const Vector3& viewer, const Matrix4& localToWorld, const Vector3& origin, const Vector3& colour, const Matrix4& world2light ) override {
+	}
+	// the water material's own (OpenGLStateBucket::render, after its state is applied)
+	void setMaterial( const IShader& shader, const Vector3& viewer ){
+		if ( !m_on )
+			return;
+		float refraction[4] = { 1, 1, 1, 0 }, reflection[3] = { 1, 1, 1 }, fog[2] = { 0, 0 };
+		std::sscanf( shader.getMaterialInfo( "refraction" ), "%f %f %f %f", &refraction[0], &refraction[1], &refraction[2], &refraction[3] );
+		std::sscanf( shader.getMaterialInfo( "reflecttint" ), "%f %f %f", &reflection[0], &reflection[1], &reflection[2] );
+		std::sscanf( shader.getMaterialInfo( "fogrange" ), "%f %f", &fog[0], &fog[1] );
+		gl().glUniform4fv( u_refraction, 1, refraction );
+		gl().glUniform3fv( u_reflection, 1, reflection );
+		gl().glUniform2fv( u_fog, 1, fog );
+		gl().glUniform3f( u_viewer, viewer.x(), viewer.y(), viewer.z() );
+	}
+} g_waterProgram;
+
+#include "lightpreview.h"
+LightPreview g_lightPreview;
+static Matrix4 g_frameModelview = g_matrix4_identity; // the view of the frame being drawn: the lights go to eye space with it
+
+// "Render Light": textured surfaces lit per pixel by the map's lights (g_lightPreview) as vrad sums them, its result
+// brought from linear to the screen's gamma
+// shadows: the sun's only, from its shadow map (LightShadow_begin; camwindow.cpp draws the casters into it)
+// ponytail: light and light_spot cast no shadows (they'd need a cube map each); $detail and fog drop on the lit surfaces
+static GLuint g_shadowTexture = 0, g_shadowFbo = 0;
+static int g_shadowSize = 0;
+static GLint g_shadowViewFbo = 0;
+bool g_shadowPass = false; // the buckets draw only what casts the sun's shadow, depth only
+bool LightShadow_begin( int size ){
+	static bool failed = false;
+	if ( failed )
+		return false;
+	QOpenGLExtraFunctions& fx = *QOpenGLContext::currentContext()->extraFunctions();
+	gl().glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &g_shadowViewFbo );
+	if ( g_shadowSize != size ) {
+		if ( g_shadowTexture == 0 )
+			gl().glGenTextures( 1, &g_shadowTexture );
+		if ( g_shadowFbo == 0 )
+			fx.glGenFramebuffers( 1, &g_shadowFbo );
+		gl().glBindTexture( GL_TEXTURE_2D, g_shadowTexture );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+		gl().glTexParameteri( GL_TEXTURE_2D, 0x884C /* GL_TEXTURE_COMPARE_MODE */, GL_NONE );
+		fx.glBindFramebuffer( GL_FRAMEBUFFER, g_shadowFbo );
+		bool complete = false;
+		for ( const GLenum format : c_depthFormats ) { // the first one the driver takes
+			if ( format == 0x88F0 )
+				continue;
+			gl().glTexImage2D( GL_TEXTURE_2D, 0, format, size, size, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr );
+			fx.glFramebufferTexture2D( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_shadowTexture, 0 );
+			gl().glDrawBuffer( GL_NONE );
+			gl().glReadBuffer( GL_NONE );
+			if ( ( complete = gl().glGetError() == GL_NO_ERROR && fx.glCheckFramebufferStatus( GL_FRAMEBUFFER ) == GL_FRAMEBUFFER_COMPLETE ) )
+				break;
+		}
+		gl().glBindTexture( GL_TEXTURE_2D, 0 );
+		if ( !complete ) {
+			fx.glBindFramebuffer( GL_FRAMEBUFFER, g_shadowViewFbo );
+			globalWarningStream() << "Render Light: no shadow map (the driver takes no depth texture to draw into)\n";
+			return !( failed = true );
+		}
+		g_shadowSize = size;
+	}
+	fx.glBindFramebuffer( GL_FRAMEBUFFER, g_shadowFbo );
+	gl().glViewport( 0, 0, size, size );
+	gl().glDepthMask( GL_TRUE );
+	gl().glClear( GL_DEPTH_BUFFER_BIT );
+	gl().glColorMask( GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE );
+	gl().glEnable( GL_POLYGON_OFFSET_FILL ); // a little further from the sun: no stripes of self shadow
+	gl().glPolygonOffset( 2, 4 );
+	gl().glEnable( 0x864F /* GL_DEPTH_CLAMP */ ); // casters nearer the sun than the map's near plane still cast
+	g_shadowPass = true;
+	return true;
+}
+void LightShadow_end(){
+	g_shadowPass = false;
+	gl().glDisable( 0x864F /* GL_DEPTH_CLAMP */ );
+	gl().glDisable( GL_POLYGON_OFFSET_FILL );
+	gl().glPolygonOffset( -1, 1 );
+	gl().glColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
+	QOpenGLContext::currentContext()->extraFunctions()->glBindFramebuffer( GL_FRAMEBUFFER, g_shadowViewFbo );
+}
+
+class LightPreviewProgram final : public GLProgram
+{
+	GLuint m_program = 0;
+	bool m_failed = false;
+	GLint u_count = -1, u_pos = -1, u_col = -1, u_dir = -1, u_att = -1, u_cone = -1, u_sunDir = -1, u_sunCol = -1, u_ambient = -1;
+	GLint u_shadowOn = -1, u_shadowMatrix = -1, u_shadowBias = -1, u_shadowTexel = -1, u_shadowNormal = -1;
+	bool build(){
+		m_program = GLSL_build(
+			"varying vec3 v_eye, v_normal;\n"
+			"void main(){\n"
+			"  v_eye = ( gl_ModelViewMatrix * gl_Vertex ).xyz;\n"
+			"  v_normal = gl_NormalMatrix * gl_Normal;\n"
+			"  gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;\n"
+			"  gl_FrontColor = gl_Color;\n"
+			"  gl_Position = ftransform();\n"
+			"}\n",
+			"#define MAX 32\n"
+			"uniform sampler2D u_texture; uniform int u_count;\n"
+			"uniform vec4 u_pos[MAX], u_col[MAX], u_dir[MAX], u_att[MAX];\n" // pos.xyz; col.rgb radius; dir.xyz exponent; att c l q
+			"uniform vec2 u_cone[MAX];\n" // inner, outer cosines; -2: a point light
+			"uniform vec3 u_sunDir, u_sunCol, u_ambient;\n"
+			"uniform sampler2D u_shadow; uniform mat4 u_shadowMatrix; uniform float u_shadowOn, u_shadowBias, u_shadowTexel, u_shadowNormal;\n"
+			"varying vec3 v_eye, v_normal;\n"
+			"float sunLit( vec3 n ){\n" // the share of 4 shadow map samples around this point the sun reaches; 1 outside the map
+			"  if ( u_shadowOn < 0.5 ) return 1.0;\n"
+			"  vec4 s = u_shadowMatrix * vec4( v_eye + n * u_shadowNormal, 1.0 );\n"
+			"  if ( s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0 || s.z > 1.0 ) return 1.0;\n"
+			"  float lit = 0.0, z = s.z - u_shadowBias, h = u_shadowTexel * 0.5;\n"
+			"  lit += z <= texture2D( u_shadow, s.xy + vec2( -h, -h ) ).r ? 1.0 : 0.0;\n"
+			"  lit += z <= texture2D( u_shadow, s.xy + vec2(  h, -h ) ).r ? 1.0 : 0.0;\n"
+			"  lit += z <= texture2D( u_shadow, s.xy + vec2( -h,  h ) ).r ? 1.0 : 0.0;\n"
+			"  lit += z <= texture2D( u_shadow, s.xy + vec2(  h,  h ) ).r ? 1.0 : 0.0;\n"
+			"  return lit * 0.25;\n"
+			"}\n"
+			"void main(){\n"
+			"  vec3 n = normalize( v_normal );\n"
+			"  float sun = max( dot( n, -u_sunDir ), 0.0 );\n"
+			"  vec3 light = u_ambient + u_sunCol * ( sun > 0.0 ? sun * sunLit( n ) : 0.0 );\n"
+			"  for ( int i = 0; i < MAX; ++i ) {\n"
+			"    if ( i >= u_count ) break;\n"
+			"    vec3 l = u_pos[i].xyz - v_eye; float d = length( l ); l /= d;\n"
+			"    if ( u_col[i].w > 0.0 && d > u_col[i].w ) continue;\n"
+			"    float k = max( dot( n, l ), 0.0 ) / max( u_att[i].x + d * ( u_att[i].y + d * u_att[i].z ), 0.001 );\n"
+			"    if ( u_cone[i].x > -1.5 ) {\n"
+			"      float c = dot( -l, u_dir[i].xyz );\n"
+			"      if ( c < u_cone[i].y ) continue;\n"
+			"      if ( c < u_cone[i].x ) {\n"
+			"        float m = ( c - u_cone[i].y ) / max( u_cone[i].x - u_cone[i].y, 0.0001 );\n"
+			"        k *= ( u_dir[i].w != 0.0 && u_dir[i].w != 1.0 ) ? pow( m, u_dir[i].w ) : m;\n"
+			"      }\n"
+			"    }\n"
+			"    light += u_col[i].rgb * k;\n"
+			"  }\n"
+			"  vec4 t = texture2D( u_texture, gl_TexCoord[0].xy ) * gl_Color;\n"
+			"  gl_FragColor = vec4( t.rgb * pow( light, vec3( 1.0 / 2.2 ) ), t.a );\n"
+			"}\n" );
+		if ( m_program == 0 )
+			return false;
+		gl().glUseProgram( m_program );
+		gl().glUniform1i( gl().glGetUniformLocation( m_program, "u_texture" ), 0 );
+		gl().glUniform1i( gl().glGetUniformLocation( m_program, "u_shadow" ), 1 );
+		u_shadowOn = gl().glGetUniformLocation( m_program, "u_shadowOn" );
+		u_shadowMatrix = gl().glGetUniformLocation( m_program, "u_shadowMatrix" );
+		u_shadowBias = gl().glGetUniformLocation( m_program, "u_shadowBias" );
+		u_shadowTexel = gl().glGetUniformLocation( m_program, "u_shadowTexel" );
+		u_shadowNormal = gl().glGetUniformLocation( m_program, "u_shadowNormal" );
+		u_count = gl().glGetUniformLocation( m_program, "u_count" );
+		u_pos = gl().glGetUniformLocation( m_program, "u_pos" );
+		u_col = gl().glGetUniformLocation( m_program, "u_col" );
+		u_dir = gl().glGetUniformLocation( m_program, "u_dir" );
+		u_att = gl().glGetUniformLocation( m_program, "u_att" );
+		u_cone = gl().glGetUniformLocation( m_program, "u_cone" );
+		u_sunDir = gl().glGetUniformLocation( m_program, "u_sunDir" );
+		u_sunCol = gl().glGetUniformLocation( m_program, "u_sunCol" );
+		u_ambient = gl().glGetUniformLocation( m_program, "u_ambient" );
+		gl().glUseProgram( 0 );
+		return true;
+	}
+public:
+	bool usable(){
+		if ( m_program == 0 && !m_failed )
+			m_failed = !build();
+		return !m_failed;
+	}
+	void enable() override {
+		if ( !usable() )
+			return;
+		gl().glUseProgram( m_program );
+		const LightPreview& lp = g_lightPreview;
+		const std::size_t count = std::min( lp.lights.size(), LightPreview::max );
+		float pos[LightPreview::max * 4], col[LightPreview::max * 4], dir[LightPreview::max * 4], att[LightPreview::max * 4], cone[LightPreview::max * 2];
+		for ( std::size_t i = 0; i < count; ++i ) {
+			const PreviewLight& l = lp.lights[i];
+			const Vector3 p = matrix4_transformed_point( g_frameModelview, l.origin );
+			const Vector3 d = vector3_normalised( matrix4_transformed_direction( g_frameModelview, l.direction ) );
+			const float v[4][4] = { { p.x(), p.y(), p.z(), 1 }, { l.colour.x(), l.colour.y(), l.colour.z(), l.radius },
+			                        { d.x(), d.y(), d.z(), l.exponent }, { l.constant, l.linear, l.quadratic, 0 } };
+			std::copy_n( v[0], 4, pos + i * 4 );
+			std::copy_n( v[1], 4, col + i * 4 );
+			std::copy_n( v[2], 4, dir + i * 4 );
+			std::copy_n( v[3], 4, att + i * 4 );
+			cone[i * 2] = l.inner;
+			cone[i * 2 + 1] = l.outer;
+		}
+		gl().glUniform1i( u_count, int( count ) );
+		if ( count != 0 ) {
+			gl().glUniform4fv( u_pos, count, pos );
+			gl().glUniform4fv( u_col, count, col );
+			gl().glUniform4fv( u_dir, count, dir );
+			gl().glUniform4fv( u_att, count, att );
+			gl().glUniform2fv( u_cone, count, cone );
+		}
+		const Vector3 sun = vector3_normalised( matrix4_transformed_direction( g_frameModelview, lp.sunDirection ) );
+		gl().glUniform3f( u_sunDir, sun.x(), sun.y(), sun.z() );
+		gl().glUniform3f( u_sunCol, lp.sunColour.x(), lp.sunColour.y(), lp.sunColour.z() );
+		gl().glUniform3f( u_ambient, lp.ambient.x(), lp.ambient.y(), lp.ambient.z() );
+		gl().glUniform1f( u_shadowOn, lp.shadows ? 1.f : 0.f );
+		if ( lp.shadows ) { // eye space -> the sun's map: 0..1 texture coordinates and depth
+			const Matrix4 bias( 0.5f, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0, 0.5f, 0, 0.5f, 0.5f, 0.5f, 1 );
+			const Matrix4 m = matrix4_multiplied_by_matrix4( matrix4_multiplied_by_matrix4( bias, lp.sunViewProj ), matrix4_full_inverse( g_frameModelview ) );
+			gl().glUniformMatrix4fv( u_shadowMatrix, 1, GL_FALSE, reinterpret_cast<const float*>( &m ) );
+			gl().glUniform1f( u_shadowBias, lp.shadowBias );
+			gl().glUniform1f( u_shadowTexel, lp.shadowTexel );
+			gl().glUniform1f( u_shadowNormal, lp.shadowNormal );
+			gl().glActiveTexture( GL_TEXTURE1 );
+			gl().glBindTexture( GL_TEXTURE_2D, g_shadowTexture );
+			gl().glActiveTexture( GL_TEXTURE0 );
+		}
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+	void disable() override {
+		gl().glUseProgram( 0 );
+	}
+	void setParameters( const Vector3& viewer, const Matrix4& localToWorld, const Vector3& origin, const Vector3& colour, const Matrix4& world2light ) override {
+	}
+} g_lightPreviewProgram;
+
+void ShaderCache_setFog( bool enabled, const Vector3& colour, float start, float end, float maxDensity, float farZ ){
+	g_fogPreview = FogPreview{ enabled, Vector4( colour, 1 ), start, end, maxDensity, farZ };
+}
+
 inline void setFogState( const OpenGLFogState& state ){
 	gl().glFogi( GL_FOG_MODE, state.mode );
 	gl().glFogf( GL_FOG_DENSITY, state.density );
@@ -813,6 +1332,43 @@ inline void setFogState( const OpenGLFogState& state ){
 
 #define DEBUG_SHADERS 0
 void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned int globalstate );
+
+// scrolling / animated Source materials move on the selected brushes and models (g_materialsPlaying), on all of them
+// while View > Camera > Animate Models is on; the rest show their start (frame 0)
+extern bool g_animateModels;
+extern bool g_renderMaterials; // camwindow.cpp: "Render Material", every moving material plays
+bool g_texturesAnimated = false; // the last render drew one moving: the camera keeps redrawing
+static float Render_textureTime( bool playing ){
+	static const auto start = std::chrono::steady_clock::now();
+	return playing ? std::chrono::duration<float>( std::chrono::steady_clock::now() - start ).count() : 0;
+}
+
+inline void setTextureState( GLint& current, const GLint& texture, GLenum textureUnit );
+
+// a moving material (current.m_texShader, OpenGLState_apply has set the pass up) playing or at its start: its frame on
+// unit 0, its texture matrix and its proxy-driven colour
+static void Material_play( OpenGLState& current, bool playing ){
+	const float time = Render_textureTime( playing );
+	if ( qtexture_t* frame = current.m_texShader->getFrame( time ) ) {
+		setTextureState( current.m_texture, frame->texture_number, GL_TEXTURE0 );
+		g_texturesAnimated |= playing;
+	}
+	float m[16];
+	bool animated = false;
+	if ( current.m_texShader->getTexMatrix( time, m, animated ) ) {
+		gl().glActiveTexture( GL_TEXTURE0 );
+		gl().glMatrixMode( GL_TEXTURE );
+		gl().glLoadMatrixf( m );
+		gl().glMatrixMode( GL_MODELVIEW );
+	}
+	g_texturesAnimated |= animated && playing;
+	float c[4];
+	if ( ( current.m_state & RENDER_TEXTURE ) != 0 && current.m_texShader->getColour( time, c ) ) {
+		gl().glColor4fv( c );
+		current.m_tint = Vector3( c[0], c[1], c[2] ); // what's set: the next pass sets its own
+		current.m_colour[3] = c[3];
+	}
+}
 
 class OpenGLShaderCache final : public ShaderCache, public TexturesCacheObserver, public ModuleObserver
 {
@@ -877,6 +1433,7 @@ public:
 		m_shaders.release( name );
 	}
 	void render( RenderStateFlags globalstate, const Matrix4& modelview, const Matrix4& projection, const Vector3& viewer ) override {
+		g_frameModelview = modelview;
 		gl().glMatrixMode( GL_PROJECTION );
 		gl().glLoadMatrixf( reinterpret_cast<const float*>( &projection ) );
 #if 0
@@ -970,20 +1527,54 @@ public:
 		gl().glHint( GL_FOG_HINT, GL_NICEST );
 		gl().glDisable( GL_FOG );
 		setFogState( OpenGLFogState() );
+		if ( g_fogPreview.enabled && !g_fogPass.usable() ) { // no state asks for fog: it stays on for the whole render
+			++g_fogPreviewFrame; // the passes set the colour again
+			gl().glEnable( GL_FOG );
+			gl().glFogi( GL_FOG_MODE, GL_LINEAR );
+			// ponytail: GL's linear fog has no ceiling or far plane: past start + maxdensity * ( end - start ) it thickens on
+			gl().glFogf( GL_FOG_START, g_fogPreview.start );
+			gl().glFogf( GL_FOG_END, g_fogPreview.end );
+			gl().glFogfv( GL_FOG_COLOR, vector4_to_array( g_fogPreview.colour ) );
+		}
 
 		GlobalOpenGL_debugAssertNoErrors();
 
 		debug_string( "begin rendering" );
+		g_texturesAnimated = false;
+		g_waterProgram.frame();
+		const auto resetState = [&]{
+			OpenGLState reset = current; /* reset some states */
+			reset.m_state = current.m_state & ~RENDER_TEXT; /* popmatrix after RENDER_TEXT */
+			reset.m_program = nullptr; /* disable shader */
+			reset.m_texShader = nullptr; /* identity texture matrix */
+			OpenGLState_apply( reset, current, globalstate );
+		};
+		// the per pixel fog goes over the scene before the selection, overlay and text passes; the sky faces are drawn
+		// after it, clear as the game's 2D sky is
+		std::vector<OpenGLStateBucket*> skies;
+		bool fogged = !g_fogPreview.enabled;
+		const auto fog = [&]{
+			resetState();
+			g_fogPass.draw( g_fogPreview.colour, g_fogPreview.start, g_fogPreview.end, g_fogPreview.maxDensity, g_fogPreview.farZ );
+			for ( OpenGLStateBucket* bucket : skies )
+				bucket->render( current, globalstate, viewer );
+			fogged = true;
+		};
 		for ( auto& [ state, bucket ] : g_state_sorted )
 		{
-			bucket->render( current, globalstate, viewer );
+			if ( !fogged && bucket->state().m_sort >= OpenGLState::eSortHighlight )
+				fog();
+			if ( bucket->state().m_program == &g_skyboxGLSL )
+				g_waterProgram.sky( bucket->state().m_textureSkyBox );
+			if ( !fogged && bucket->state().m_program == &g_skyboxGLSL )
+				skies.push_back( bucket );
+			else
+				bucket->render( current, globalstate, viewer );
 		}
+		if ( !fogged )
+			fog();
+		resetState();
 		debug_string( "end rendering" );
-
-		OpenGLState reset = current; /* reset some states */
-		reset.m_state = current.m_state & ~RENDER_TEXT; /* popmatrix after RENDER_TEXT */
-		reset.m_program = nullptr; /* disable shader */
-		OpenGLState_apply( reset, current, globalstate );
 	}
 	void realise() override {
 		if ( --m_unrealised == 0 ) {
@@ -1016,10 +1607,22 @@ public:
 			}
 			if( GlobalOpenGL().contextValid )
 				g_skyboxGLSL.destroy();
+			if ( GlobalOpenGL().contextValid && g_waterFresnel != 0 )
+				gl().glDeleteTextures( 1, &g_waterFresnel );
+			g_waterFresnel = 0;
 		}
 	}
 	bool realised(){
 		return m_unrealised == 0;
+	}
+	void refreshSky(){
+		if ( !realised() )
+			return;
+		for ( auto& shader : m_shaders )
+			if ( !shader.value.empty() && strstr( shader.key.c_str(), "tools/toolsskybox" ) != nullptr ) {
+				shader.value->unrealise();
+				shader.value->realise( shader.key );
+			}
 	}
 
 
@@ -1109,6 +1712,10 @@ public:
 };
 
 static OpenGLShaderCache* g_ShaderCache;
+
+void ShaderCache_refreshSky(){
+	g_ShaderCache->refreshSky();
+}
 
 void ShaderCache_extensionsInitialised(){
 	g_ShaderCache->extensionsInitialised();
@@ -1229,6 +1836,7 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 	if ( self.m_state & RENDER_TEXT ) {
 		globalstate |= RENDER_TEXTURE | RENDER_BLEND | RENDER_FILL | RENDER_TEXT;
 	}
+	globalstate |= RENDER_CULLFRONT;
 
 	const unsigned int state = self.m_state & globalstate;
 	const unsigned int delta = state ^ current.m_state;
@@ -1313,7 +1921,7 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 
 		gl().glEnable( GL_TEXTURE_2D );
 
-		gl().glColor4f( 1, 1, 1, self.m_colour[3] );
+		gl().glColor4f( self.m_tint[0], self.m_tint[1], self.m_tint[2], self.m_colour[3] );
 		debug_colour( "setting texture" );
 
 		gl().glEnableClientState( GL_TEXTURE_COORD_ARRAY );
@@ -1353,6 +1961,9 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 	}
 
 	setState( state, delta, RENDER_CULLFACE, GL_CULL_FACE );
+	if ( delta & RENDER_CULLFRONT ) {
+		gl().glCullFace( ( state & RENDER_CULLFRONT ) ? GL_FRONT : GL_BACK );
+	}
 
 	if ( delta & state & RENDER_SMOOTH ) {
 		gl().glShadeModel( GL_SMOOTH );
@@ -1470,7 +2081,7 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 		GLint texture7 = 0;
 		//if( state & RENDER_TEXTURE ) != 0)
 		{
-			texture0 = self.m_texture;
+			texture0 = self.m_texture; // a moving material's frame: Material_play
 			texture1 = self.m_texture1;
 			texture2 = self.m_texture2;
 			texture3 = self.m_texture3;
@@ -1489,9 +2100,40 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 			setTextureState( current.m_texture5, texture5, GL_TEXTURE5 );
 			setTextureState( current.m_texture6, texture6, GL_TEXTURE6 );
 			setTextureState( current.m_texture7, texture7, GL_TEXTURE7 );
+			gl().glActiveTexture( GL_TEXTURE0 );
+			gl().glClientActiveTexture( GL_TEXTURE0 ); // the renderables' texcoord arrays are unit 0's
 		}
 	}
 
+
+	// Source materials: $detailscale here, $basetexturetransform / TextureScroll in Material_play; everything else draws
+	// with an identity texture matrix
+	if ( self.m_texShader != nullptr || current.m_texShader != nullptr ) {
+		float m[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+		bool set = false;
+		if ( self.m_texShader != nullptr && self.m_texDetail ) {
+			float scale[2];
+			set = self.m_texShader->getDetail( scale ) != nullptr;
+			m[0] = scale[0];
+			m[5] = scale[1];
+		}
+		gl().glActiveTexture( GL_TEXTURE0 );
+		gl().glMatrixMode( GL_TEXTURE );
+		if ( set )
+			gl().glLoadMatrixf( m );
+		else
+			gl().glLoadIdentity();
+		gl().glMatrixMode( GL_MODELVIEW );
+		if ( self.m_texDetail && self.m_blend_src == GL_DST_COLOR ) { // $detail by its factor: Cf (1 - d) + Cc d, Cc 1 when multiplying
+			const GLfloat c = self.m_blend_dst == GL_ZERO ? 1 : 1 - self.m_colour[0], env[4] = { c, c, c, 1 };
+			gl().glTexEnvfv( GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, env );
+			gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND );
+		}
+		else if ( current.m_texDetail )
+			gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE );
+		current.m_texShader = self.m_texShader;
+		current.m_texDetail = self.m_texDetail;
+	}
 
 	if( current.m_textureSkyBox != self.m_textureSkyBox ){
 		gl().glActiveTexture( GL_TEXTURE0 );
@@ -1501,9 +2143,9 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 		current.m_textureSkyBox = self.m_textureSkyBox;
 	}
 
-	if ( state & RENDER_TEXTURE && self.m_colour[3] != current.m_colour[3] ) {
+	if ( state & RENDER_TEXTURE && ( self.m_colour[3] != current.m_colour[3] || self.m_tint != current.m_tint ) ) {
 		debug_colour( "setting alpha" );
-		gl().glColor4f( 1, 1, 1, self.m_colour[3] );
+		gl().glColor4f( self.m_tint[0], self.m_tint[1], self.m_tint[2], self.m_colour[3] );
 		GlobalOpenGL_debugAssertNoErrors();
 	}
 
@@ -1514,6 +2156,7 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 		GlobalOpenGL_debugAssertNoErrors();
 	}
 	current.m_colour = self.m_colour;
+	current.m_tint = self.m_tint;
 
 	if ( state & RENDER_BLEND
 	     && ( self.m_blend_src != current.m_blend_src || self.m_blend_dst != current.m_blend_dst ) ) {
@@ -1521,6 +2164,28 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 		GlobalOpenGL_debugAssertNoErrors();
 		current.m_blend_src = self.m_blend_src;
 		current.m_blend_dst = self.m_blend_dst;
+	}
+
+	// the fog preview fades each pass to what leaves the colour under it alone: a blend that multiplies it fogs to
+	// white (modulate) or mid grey (2x, a $detail pass), one that adds to it to black; the rest to the fog's colour
+	if ( g_fogPreview.enabled ) {
+		Vector4 fogColour = g_fogPreview.colour;
+		if ( state & RENDER_BLEND ) {
+			const GLenum src = self.m_blend_src, dst = self.m_blend_dst;
+			if ( src == GL_DST_COLOR && dst == GL_SRC_COLOR )
+				fogColour = Vector4( 0.5f, 0.5f, 0.5f, 1 );
+			else if ( ( src == GL_DST_COLOR && dst == GL_ZERO ) || ( src == GL_ZERO && dst == GL_SRC_COLOR ) )
+				fogColour = Vector4( 1, 1, 1, 1 );
+			else if ( dst == GL_ONE )
+				fogColour = Vector4( 0, 0, 0, 1 );
+		}
+		static Vector4 fogSet( -1, -1, -1, -1 );
+		static unsigned frame = 0;
+		if ( frame != g_fogPreviewFrame || fogColour != fogSet ) {
+			gl().glFogfv( GL_FOG_COLOR, vector4_to_array( fogColour ) );
+			fogSet = fogColour;
+			frame = g_fogPreviewFrame;
+		}
 	}
 
 	if ( !( state & RENDER_FILL )
@@ -1539,6 +2204,9 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 
 	current.m_state = state;
 
+	if ( self.m_texShader != nullptr && !self.m_texDetail ) // Renderables_flush plays the selected ones
+		Material_play( current, g_animateModels || g_renderMaterials );
+
 	GlobalOpenGL_debugAssertNoErrors();
 }
 
@@ -1550,8 +2218,12 @@ void Renderables_flush( OpenGLStateBucket::Renderables& renderables, OpenGLState
 		current.m_program->setParameters( viewer, g_matrix4_identity, g_vector3_identity, g_vector3_identity, g_matrix4_identity );
 	}
 
+	const bool moving = current.m_texShader != nullptr && !current.m_texDetail && !g_animateModels && !g_renderMaterials;
+	bool playing = false; // as OpenGLState_apply left it
 	for ( const auto& rend : renderables )
 	{
+		if ( moving && rend.m_playing != playing )
+			Material_play( current, playing = rend.m_playing );
 		//qglLoadMatrixf( i->m_transform );
 		if ( !transform || ( transform != rend.m_transform && !matrix4_affine_equal( *transform, *rend.m_transform ) ) ) {
 			count_transform();
@@ -1613,6 +2285,55 @@ void Renderables_flush( OpenGLStateBucket::Renderables& renderables, OpenGLState
 	renderables.clear();
 }
 
+// Source water's Fresnel pass (OpenGLShader::construct): its texture1, on unit 1 sphere-mapped over the ripples of unit 0;
+// white, its alpha pow( 1 - N.V, 5 ) as water_ps2x's, the sphere map's radius being sin( view to normal angle ) / 2 at
+// the view's centre
+// ponytail: per vertex from the eye-space reflection vector, which a sphere map measures from the view axis: off by half
+// a vertex's angle from that axis, and a large face interpolates it between its corners; a GLSL pass would be exact
+static GLuint Water_fresnelTexture(){
+	if ( g_waterFresnel == 0 ) {
+		constexpr int size = 64;
+		std::vector<GLubyte> pixels( size * size * 4, 255 );
+		for ( int y = 0; y < size; ++y )
+			for ( int x = 0; x < size; ++x ) {
+				const float s = ( x + .5f ) / size - .5f, t = ( y + .5f ) / size - .5f;
+				const float sine = std::min( 2 * std::sqrt( s * s + t * t ), 1.f );
+				pixels[( y * size + x ) * 4 + 3] = GLubyte( 255 * std::pow( 1 - std::sqrt( 1 - sine * sine ), 5.f ) );
+			}
+		gl().glGenTextures( 1, &g_waterFresnel );
+		gl().glBindTexture( GL_TEXTURE_2D, g_waterFresnel );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+		gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+		gl().glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data() );
+		gl().glBindTexture( GL_TEXTURE_2D, 0 );
+	}
+	return g_waterFresnel;
+}
+// turns unit 1's sphere map on / off around the Fresnel pass's renderables; false: not that pass
+static bool Water_fresnel( const OpenGLState& state, unsigned int globalstate, bool on ){
+	if ( g_waterFresnel == 0 || state.m_texture1 != GLint( g_waterFresnel ) || ( state.m_state & globalstate & RENDER_TEXTURE ) == 0 )
+		return false;
+	if ( ( state.m_state & globalstate & RENDER_LIGHTING ) != 0 ) // on for the normals only
+		on ? gl().glDisable( GL_LIGHTING ) : gl().glEnable( GL_LIGHTING );
+	gl().glActiveTexture( GL_TEXTURE1 );
+	if ( on ) {
+		gl().glTexGeni( GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP );
+		gl().glTexGeni( GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP );
+		gl().glEnable( GL_TEXTURE_GEN_S );
+		gl().glEnable( GL_TEXTURE_GEN_T );
+		gl().glEnable( GL_TEXTURE_2D );
+	}
+	else {
+		gl().glDisable( GL_TEXTURE_GEN_S );
+		gl().glDisable( GL_TEXTURE_GEN_T );
+		gl().glDisable( GL_TEXTURE_2D );
+	}
+	gl().glActiveTexture( GL_TEXTURE0 );
+	return true;
+}
+
 void OpenGLStateBucket::render( OpenGLState& current, unsigned int globalstate, const Vector3& viewer ){
 	if ( ( globalstate & m_state.m_state & RENDER_SCREEN ) != 0 ) {
 		OpenGLState_apply( m_state, current, globalstate );
@@ -1640,8 +2361,58 @@ void OpenGLStateBucket::render( OpenGLState& current, unsigned int globalstate, 
 		gl().glPopMatrix();
 	}
 	else if ( !m_renderables.empty() ) {
+		if ( g_shadowPass ) { // the sun's shadow map: opaque material surfaces (no tools but nodraw, glass, sky, water, editor models)
+			const char* name = m_state.m_texShader != nullptr ? m_state.m_texShader->getName() : "";
+			if ( string_equal_prefix_nocase( name, "materials/" ) )
+				name += 10;
+			const bool tool = string_equal_prefix_nocase( name, "tools/" ) && !string_equal_prefix_nocase( name, "tools/toolsnodraw" )
+			               && !string_equal_prefix_nocase( name, "tools/toolsblack" );
+			if ( m_state.m_program == nullptr && !m_state.m_editorOnly && m_state.m_sort <= OpenGLState::eSortFullbright && !tool
+			  && ( m_state.m_state & ( RENDER_TEXTURE | RENDER_FILL ) ) == ( RENDER_TEXTURE | RENDER_FILL ) ) {
+				OpenGLState_apply( m_state, current, globalstate );
+				Renderables_flush( m_renderables, current, globalstate, viewer );
+			}
+			m_renderables.clear();
+			return;
+		}
+		// the costly water (screen copy, refraction, reflection) only for selected water, in Game View or with Render Water;
+		// the rest plain
+		extern bool GameView_active(); // filters.cpp
+		extern bool g_renderWater; // camwindow.cpp
+		if ( m_state.m_program == &g_waterProgram && !GameView_active() && !g_renderWater ) {
+			Renderables game, plain;
+			for ( const RenderTransform& r : m_renderables )
+				( r.m_playing ? game : plain ).push_back( r );
+			if ( !plain.empty() ) {
+				OpenGLState state = m_state;
+				state.m_program = nullptr;
+				OpenGLState_apply( state, current, globalstate );
+				Renderables_flush( plain, current, globalstate, viewer );
+			}
+			if ( game.empty() ) {
+				m_renderables.clear();
+				return;
+			}
+			m_renderables.swap( game );
+		}
+		// Render Light: the camera's textured, shaded surfaces (no program of their own) lit by the map's lights
+		if ( g_lightPreview.on && m_state.m_program == nullptr && ( globalstate & RENDER_PROGRAM ) != 0
+		  && ( m_state.m_state & ( RENDER_TEXTURE | RENDER_FILL | RENDER_LIGHTING ) ) == ( RENDER_TEXTURE | RENDER_FILL | RENDER_LIGHTING )
+		  && ( globalstate & RENDER_TEXTURE ) != 0 && !m_state.m_editorOnly && g_lightPreviewProgram.usable() ) {
+			OpenGLState state = m_state;
+			state.m_program = &g_lightPreviewProgram;
+			state.m_state |= RENDER_PROGRAM;
+			OpenGLState_apply( state, current, globalstate );
+			Renderables_flush( m_renderables, current, globalstate, viewer );
+			return;
+		}
 		OpenGLState_apply( m_state, current, globalstate );
+		if ( current.m_program == &g_waterProgram )
+			g_waterProgram.setMaterial( *m_state.m_texShader, viewer );
+		const bool fresnel = Water_fresnel( m_state, globalstate, true );
 		Renderables_flush( m_renderables, current, globalstate, viewer );
+		if ( fresnel )
+			Water_fresnel( m_state, globalstate, false );
 	}
 }
 
@@ -1714,6 +2485,16 @@ inline GLenum convertBlendFactor( BlendFactor factor ){
 
 /// \todo Define special-case shaders in a data file.
 void OpenGLShader::construct( const char* name ){
+	struct EditorOnly { // the editor's own models and sprites (models/editor, editor/): Render Light leaves them unlit
+		OpenGLShader& shader;
+		const char* name;
+		~EditorOnly(){
+			const char* n = string_equal_prefix_nocase( name, "materials/" ) ? name + 10 : name;
+			if ( string_equal_prefix_nocase( n, "models/editor/" ) || string_equal_prefix_nocase( n, "editor/" ) )
+				for ( auto *bucket : shader.m_passes )
+					bucket->state().m_editorOnly = true;
+		}
+	} editorOnly{ *this, name };
 	OpenGLState& state = appendDefaultPass();
 	switch ( name[0] )
 	{
@@ -1823,6 +2604,20 @@ void OpenGLShader::construct( const char* name ){
 			state.m_state = RENDER_FILL | RENDER_DEPTHTEST | RENDER_CULLFACE | RENDER_BLEND | RENDER_COLOURWRITE/* | RENDER_DEPTHWRITE*/;
 			state.m_sort = OpenGLState::eSortHighlight;
 			state.m_depthfunc = GL_LEQUAL;
+		}
+		else if ( string_equal( name + 1, "CAM_OUTLINE" ) ) {
+			// thick lines of the back faces: the front faces hide them inside, past the silhouette they show
+			state.m_colour = Vector4( g_camwindow_globals.color_selbrushes3d, 1 );
+			state.m_state = RENDER_CULLFACE | RENDER_CULLFRONT | RENDER_DEPTHTEST | RENDER_COLOURWRITE;
+			state.m_sort = OpenGLState::eSortOverlayFirst + 1;
+			state.m_linewidth = 4;
+			state.m_depthfunc = GL_LEQUAL;
+
+			// first the front faces into the depth buffer only: translucent models write no depth of their own
+			OpenGLState& depth = appendDefaultPass();
+			depth.m_state = RENDER_FILL | RENDER_CULLFACE | RENDER_DEPTHTEST | RENDER_DEPTHWRITE;
+			depth.m_sort = OpenGLState::eSortOverlayFirst;
+			depth.m_depthfunc = GL_LEQUAL;
 		}
 		else if ( string_equal( name + 1, "CAM_OVERLAY" ) ) {
 #if 0
@@ -2037,6 +2832,70 @@ void OpenGLShader::construct( const char* name ){
 				}
 			}
 			state.m_colour = Vector4( m_shader->getTexture()->color, 1 );
+			m_shader->getTint( vector3_to_array( state.m_tint ) );
+			{
+				float m[16];
+				bool animated;
+				if ( m_shader->getTexMatrix( 0, m, animated ) || m_shader->getFrame( 0 ) != nullptr )
+					state.m_texShader = m_shader;
+			}
+			if ( string_equal( m_shader->getMaterialInfo( "$selfillum" ), "1" ) ) { // glows where the base alpha (or $selfillummask) is: unshaded texture over the lit face, by its alpha
+				if ( ( m_shader->getFlags() & ( QER_TRANS | QER_ALPHATEST ) ) != 0 )
+					state.m_state &= ~RENDER_LIGHTING; // the alpha is see-through here: the whole face glows
+				else {
+					// ponytail: an AnimatedTexture base glows by its frames' own alpha, the mask goes with frame 0 only
+					OpenGLState& pass = appendDefaultPass();
+					qtexture_t* masked = m_shader->getSelfIllum();
+					pass.m_texture = masked != nullptr && masked->texture_number != 0 ? masked->texture_number : state.m_texture;
+					pass.m_state = RENDER_FILL | RENDER_TEXTURE | RENDER_DEPTHTEST | RENDER_COLOURWRITE | RENDER_BLEND | ( state.m_state & RENDER_CULLFACE );
+					pass.m_colour = Vector4( 1, 1, 1, 1 );
+					pass.m_sort = OpenGLState::eSortTranslucent;
+					pass.m_depthfunc = GL_LEQUAL;
+					pass.m_blend_src = GL_SRC_ALPHA;
+					pass.m_blend_dst = GL_ONE_MINUS_SRC_ALPHA;
+					pass.m_texShader = state.m_texShader;
+				}
+			}
+			float detailScale[2];
+			if ( ( m_shader->getFlags() & QER_TRANS ) == 0 )
+				if ( qtexture_t* detail = m_shader->getDetail( detailScale ); detail != nullptr && detail->texture_number != 0 ) {
+					OpenGLState& pass = appendDefaultPass(); // modulate 2x over the drawn base: mid grey changes nothing
+					pass.m_texture = detail->texture_number;
+					pass.m_state = RENDER_FILL | RENDER_TEXTURE | RENDER_DEPTHTEST | RENDER_COLOURWRITE | RENDER_BLEND | ( state.m_state & RENDER_CULLFACE );
+					const char* factorText = m_shader->getMaterialInfo( "$detailblendfactor" );
+					const float factor = std::clamp( string_empty( factorText ) ? 1.f : float( atof( factorText ) ), 0.f, 1.f );
+					// the texture env blends the detail with the pass's colour (see OpenGLState_apply): Cf (1 - d) + (1 - Cf) d
+					pass.m_colour = Vector4( 0.5f * ( 1 - factor ), 0.5f * ( 1 - factor ), 0.5f * ( 1 - factor ), 1 );
+					pass.m_sort = OpenGLState::eSortTranslucent; // after every opaque base
+					pass.m_depthfunc = GL_LEQUAL;
+					pass.m_blend_src = GL_DST_COLOR;
+					pass.m_blend_dst = GL_SRC_COLOR;
+					switch ( atoi( m_shader->getMaterialInfo( "$detailblendmode" ) ) ) { // see the VMT loader for 4, 6, 7, 9-11
+					case 1: // base + detail * factor
+					case 5: // the same after lighting, as this pass is
+					case 6:
+						pass.m_colour = Vector4( 1, 1, 1, 1 ); // Cf 1: plain modulate
+						pass.m_tint = Vector3( factor, factor, factor );
+						pass.m_blend_src = GL_ONE;
+						pass.m_blend_dst = GL_ONE;
+						break;
+					case 2: // detail over the base by factor * its alpha
+					case 3: // fade to the detail by factor
+						pass.m_colour = Vector4( 1, 1, 1, factor );
+						pass.m_blend_src = GL_SRC_ALPHA;
+						pass.m_blend_dst = GL_ONE_MINUS_SRC_ALPHA;
+						break;
+					case 8: // base * lerp( 1, detail, factor )
+						pass.m_colour = Vector4( 1 - factor, 1 - factor, 1 - factor, 1 );
+						pass.m_blend_src = GL_DST_COLOR;
+						pass.m_blend_dst = GL_ZERO;
+						break;
+					}
+					if ( pass.m_blend_src == GL_DST_COLOR ) // the texture env's Cf: a textured state's glColor is its m_tint (OpenGLState_apply), not m_colour
+						pass.m_tint = Vector3( pass.m_colour[0], pass.m_colour[1], pass.m_colour[2] );
+					pass.m_texShader = m_shader;
+					pass.m_texDetail = true;
+				}
 
 			if ( ( m_shader->getFlags() & QER_TRANS ) != 0 ) {
 				state.m_state |= RENDER_BLEND;
@@ -2046,6 +2905,38 @@ void OpenGLShader::construct( const char* name ){
 				state.m_blend_src = convertBlendFactor( blendFunc.m_src );
 				state.m_blend_dst = convertBlendFactor( blendFunc.m_dst );
 				state.m_depthfunc = GL_LEQUAL;
+				if ( state.m_blend_src == GL_DST_COLOR && state.m_blend_dst == GL_SRC_COLOR )
+					state.m_state &= ~RENDER_LIGHTING; // modulate 2x: unlit 50% grey must leave what's under it alone
+				// Source water, unlit (its ripples carry their light): its fog colour, then toward its reflection colour
+				// by a Fresnel term (Water_fresnel); the same ripples and texture, so it sorts right after the water. With
+				// a $refracttexture and GLSL, WaterProgram draws all that per pixel instead, refraction and sky included
+				Vector3 reflection;
+				if ( string_equal( m_shader->getMaterialInfo( "shader" ), "water" )
+				  && std::sscanf( m_shader->getMaterialInfo( "reflection" ), "%f %f %f", &reflection[0], &reflection[1], &reflection[2] ) == 3 ) {
+					state.m_state &= ~RENDER_LIGHTING;
+					qtexture_t* normal = m_shader->getNormalMap();
+					if ( !string_empty( m_shader->getMaterialInfo( "refraction" ) ) && normal != nullptr && normal->texture_number != 0 && g_waterProgram.usable() ) {
+						// per pixel (WaterProgram), its normal map on unit 1; its material for the program's setMaterial
+						state.m_texture1 = normal->texture_number;
+						state.m_state |= RENDER_PROGRAM;
+						state.m_program = &g_waterProgram;
+						state.m_texShader = m_shader;
+					}
+					else {
+						OpenGLState& pass = appendDefaultPass();
+						pass.m_texture = state.m_texture;
+						pass.m_texture1 = Water_fresnelTexture();
+						pass.m_texShader = state.m_texShader;
+						pass.m_tint = reflection;
+						pass.m_colour = Vector4( 1, 1, 1, 1 );
+						// lit for the faces' normals, which the sphere map needs: Water_fresnel turns the light itself off
+						pass.m_state = RENDER_FILL | RENDER_TEXTURE | RENDER_LIGHTING | RENDER_DEPTHTEST | RENDER_COLOURWRITE | RENDER_BLEND | ( state.m_state & RENDER_CULLFACE );
+						pass.m_sort = OpenGLState::eSortTranslucent;
+						pass.m_depthfunc = GL_LEQUAL;
+						pass.m_blend_src = GL_SRC_ALPHA;
+						pass.m_blend_dst = GL_ONE_MINUS_SRC_ALPHA;
+					}
+				}
 //				if ( state.m_blend_src == GL_SRC_ALPHA || state.m_blend_dst == GL_SRC_ALPHA ) {
 //					state.m_state |= RENDER_DEPTHWRITE;
 //				}

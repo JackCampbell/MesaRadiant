@@ -36,6 +36,7 @@
 #include "moduleobserver.h"
 
 #include "scenelib.h"
+#include "eclasslib.h"
 #include "traverselib.h"
 #include "maplib.h"
 #include "commandlib.h"
@@ -66,6 +67,7 @@
 #include "autosave.h"
 #include "brushmodule.h"
 #include "brush.h"
+#include "displacement.h"
 #include "grid.h"
 
 class NameObserver
@@ -492,7 +494,14 @@ void Map_StartPosition(){
 
 	Vector3 origin;
 	if ( entity != nullptr && string_parse_vector3( entity->getKeyValue( "origin" ), origin ) ) {
-		FocusViews( origin, string_read_float( entity->getKeyValue( "angle" ) ) );
+		// Source: "angles" is pitch yaw roll (pitch down positive), the older "angle" a yaw; the view at eye height above it
+		Vector3 angles( 0, string_read_float( entity->getKeyValue( "angle" ) ), 0 );
+		string_parse_vector3( entity->getKeyValue( "angles" ), angles );
+		FocusViews( origin + Vector3( 0, 0, 72 ), angles[1] );
+		CamWnd& camwnd = *g_pParentWnd->GetCamWnd();
+		Vector3 view( Camera_getAngles( camwnd ) );
+		view[CAMERA_PITCH] = -angles[0];
+		Camera_setAngles( camwnd, view );
 	}
 	else
 	{
@@ -770,7 +779,9 @@ inline scene::Cloneable* Node_getCloneable( scene::Node& node ){
 inline scene::Node& node_clone( scene::Node& node ){
 	scene::Cloneable* cloneable = Node_getCloneable( node );
 	if ( cloneable != 0 ) {
-		return cloneable->clone();
+		scene::Node& clone = cloneable->clone();
+		clone.m_mapFormatData = node.m_mapFormatData;
+		return clone;
 	}
 
 	return ( new scene::NullNode )->node();
@@ -1017,6 +1028,31 @@ public:
    ================
  */
 
+// lists the entities whose "additionalequipment" is not one of the FGD's choices: the Entity Inspector can't offer such a value
+static void Map_warnUnlistedEquipment(){
+	std::size_t count = 0;
+	Scene_forEachEntity( [&count]( scene::Instance& instance ){
+		Entity* entity = Node_getEntity( instance.path().top() );
+		const char* value = entity->getKeyValue( "additionalequipment" );
+		if ( string_empty( value ) )
+			return;
+		const EntityClassAttributePair* attribute = EntityClass_findAttribute( const_cast<EntityClass&>( entity->getEntityClass() ), "additionalequipment" );
+		if ( attribute == nullptr )
+			return;
+		const ListAttributeType* list = GlobalEntityClassManager().findListType( attribute->second.m_type.c_str() );
+		if ( list == nullptr || list->findValue( value ) != list->end() )
+			return;
+		if ( count++ == 0 )
+			globalWarningStream() << "additionalequipment values not in the FGD list:\n";
+		const char* name = entity->getKeyValue( "targetname" );
+		globalWarningStream() << "  " << entity->getClassName() << ( string_empty( name ) ? "" : " " ) << name
+		                      << " at " << entity->getKeyValue( "origin" ) << ": \"" << value << "\"\n";
+	} );
+	if ( count != 0 )
+		globalWarningStream() << count << " entities with an unlisted additionalequipment\n";
+}
+
+static void Cordons_applyOnLoad(); // below
 void Map_LoadFile( const char *filename ){
 	globalOutputStream() << "Loading map from " << filename << '\n';
 	ScopeDisableScreenUpdates disableScreenUpdates( "Processing...", "Loading Map" );
@@ -1035,6 +1071,8 @@ void Map_LoadFile( const char *filename ){
 
 	globalOutputStream() << g_brushCount.get() + g_patchCount.get() << " primitives\n";
 	globalOutputStream() << g_entityCount.get() << " entities\n";
+	Map_warnUnlistedEquipment();
+	Cordons_applyOnLoad();
 
 	//GlobalEntityCreator().printStatistics();
 
@@ -1272,6 +1310,7 @@ bool Map_Save(){
 	Pointfile_Clear();
 
 	ScopeTimer timer( "map save" );
+	Disp_refreshTags();
 	SaveReferences();
 	return true; // assume success..
 }
@@ -1386,6 +1425,7 @@ public:
 
 bool Map_SaveRegion( const char *filename ){
 	ScopeRegionBrushes tmp;
+	Disp_refreshTags();
 	return MapResource_saveFile( MapFormat_forFile( filename ), GlobalSceneGraph().root(), Map_Traverse_Region, filename );
 }
 
@@ -1660,6 +1700,7 @@ tryDecompile:
  */
 bool Map_SaveFile( const char* filename ){
 	ScopeDisableScreenUpdates disableScreenUpdates( "Processing...", "Saving Map" );
+	Disp_refreshTags();
 	return MapResource_saveFile( MapFormat_forFile( filename ), GlobalSceneGraph().root(), Map_Traverse, filename );
 }
 
@@ -1671,6 +1712,7 @@ bool Map_SaveFile( const char* filename ){
 // Saves selected world brushes and whole entities with partial/full selections
 //
 bool Map_SaveSelected( const char* filename ){
+	Disp_refreshTags();
 	return MapResource_saveFile( MapFormat_forFile( filename ), GlobalSceneGraph().root(), Map_Traverse_Selected, filename );
 }
 
@@ -1846,18 +1888,24 @@ const char* getMapsPath(){
 	return g_mapsPath.c_str();
 }
 
+// where the file dialogs start: the open map's folder while it is in the current game's folder, else the game's map folder
+static const char* map_dialogPath(){
+	return Map_Unnamed( g_map ) || !path_equal_n( g_map.m_name.c_str(), g_qeglobals.m_userGamePath.c_str(), string_length( g_qeglobals.m_userGamePath.c_str() ) )
+	       ? getMapsPath() : g_map.m_name.c_str();
+}
+
 const char* map_open( const char* title ){
-	const char* path = Map_Unnamed( g_map )? getMapsPath() : g_map.m_name.c_str();
+	const char* path = map_dialogPath();
 	return file_dialog( MainFrame_getWindow(), true, title, path, MapFormat::Name, true, false, false );
 }
 
 const char* map_import( const char* title ){
-	const char* path = Map_Unnamed( g_map )? getMapsPath() : g_map.m_name.c_str();
+	const char* path = map_dialogPath();
 	return file_dialog( MainFrame_getWindow(), true, title, path, MapFormat::Name, false, true, false );
 }
 
 const char* map_save( const char* title ){
-	const char* path = Map_Unnamed( g_map )? getMapsPath() : g_map.m_name.c_str();
+	const char* path = map_dialogPath();
 	return file_dialog( MainFrame_getWindow(), false, title, path, MapFormat::Name, false, false, true );
 }
 
@@ -2430,8 +2478,12 @@ public:
 	void realise() override{
 		if ( --m_unrealised == 0 ) {
 			ASSERT_MESSAGE( !g_qeglobals.m_userGamePath.empty(), "maps_directory: user-game-path is empty" );
-			g_mapsPath = StringStream( g_qeglobals.m_userGamePath, "maps/" );
-			Q_mkdir( g_mapsPath.c_str() );
+			// Hammer keeps the .vmf sources in <game>/mapsrc (the compiled .bsp go to maps); a game without one: maps
+			g_mapsPath = StringStream( g_qeglobals.m_userGamePath, "mapsrc/" );
+			if ( !std::filesystem::is_directory( g_mapsPath.c_str() ) ) {
+				g_mapsPath = StringStream( g_qeglobals.m_userGamePath, "maps/" );
+				Q_mkdir( g_mapsPath.c_str() );
+			}
 		}
 	}
 	void unrealise() override{
@@ -2442,6 +2494,157 @@ public:
 };
 
 MapModuleObserver g_MapModuleObserver;
+
+
+// Hammer cordons, kept as the map's cordons{} text: listed, edited and written back here; one can be shown as the region
+#include "kvtext.h"
+#include "layers.h"
+#include "undolib.h"
+#include <optional>
+#include <QCheckBox>
+struct Cordon { std::string name = "cordon"; bool active = true; Vector3 mins{ -512, -512, -512 }, maxs{ 512, 512, 512 }; };
+static std::vector<Cordon> Cordons_read( bool& active ){
+	std::vector<Cordon> cordons;
+	active = false;
+	const Layers* layers = Node_getLayers( GlobalSceneGraph().root() );
+	if ( layers == nullptr )
+		return cordons;
+	const auto tokens = KeyValues_tokenize( layers->m_mapFormatData );
+	std::vector<std::string> path; // the blocks we are in
+	for ( std::size_t i = 0; i < tokens.size(); ++i ) {
+		const std::string& t = tokens[i];
+		const bool block = i + 1 < tokens.size() && tokens[i + 1] == "{";
+		if ( t == "}" ) {
+			if ( !path.empty() )
+				path.pop_back();
+		}
+		else if ( block ) {
+			const std::string name = string_equal_nocase( t.c_str(), "cordon" ) ? "cordon" : t;
+			if ( name == "cordon" )
+				cordons.emplace_back();
+			path.push_back( name ), ++i;
+		}
+		else if ( i + 1 < tokens.size() ) {
+			const std::string& value = tokens[++i];
+			const bool inCordon = std::find( path.begin(), path.end(), "cordon" ) != path.end() && !cordons.empty();
+			const auto vec = [&]{ Vector3 v; std::sscanf( value.c_str(), " (%f %f %f)", &v[0], &v[1], &v[2] ); return v; };
+			if ( string_equal_nocase( t.c_str(), "active" ) )
+				( inCordon ? cordons.back().active : active ) = value == "1";
+			else if ( inCordon && string_equal_nocase( t.c_str(), "name" ) )
+				cordons.back().name = value;
+			else if ( inCordon && string_equal_nocase( t.c_str(), "mins" ) )
+				cordons.back().mins = vec();
+			else if ( inCordon && string_equal_nocase( t.c_str(), "maxs" ) )
+				cordons.back().maxs = vec();
+		}
+	}
+	return cordons;
+}
+static void Cordons_write( const std::vector<Cordon>& cordons, bool active ){
+	Layers* layers = Node_getLayers( GlobalSceneGraph().root() );
+	if ( layers == nullptr )
+		return;
+	StringOutputStream text( 256 );
+	text << "cordons\n{\n\"active\" \"" << ( active ? 1 : 0 ) << "\"\n";
+	for ( const Cordon& c : cordons )
+		text << "cordon\n{\n\"name\" \"" << c.name.c_str() << "\"\n\"active\" \"" << ( c.active ? 1 : 0 ) << "\"\nbox\n{\n"
+		     << "\"mins\" \"(" << c.mins[0] << ' ' << c.mins[1] << ' ' << c.mins[2] << ")\"\n"
+		     << "\"maxs\" \"(" << c.maxs[0] << ' ' << c.maxs[1] << ' ' << c.maxs[2] << ")\"\n}\n}\n";
+	text << "}\n";
+	UndoableCommand undo( "cordons" );
+	MapFile* map = Node_getMapFile( *g_map.m_resource->getNode() );
+	// undone like any edit: bound to this map's root, which a new map replaces (clearing the undo history)
+	static std::optional<UndoableObject<std::string>> undoable;
+	static std::pair<const std::string*, MapFile*> bound;
+	if ( bound != std::pair<const std::string*, MapFile*>( &layers->m_mapFormatData, map ) ) {
+		if ( undoable )
+			undoable->instanceDetach( nullptr );
+		undoable.emplace( layers->m_mapFormatData );
+		undoable->instanceAttach( map );
+		bound = { &layers->m_mapFormatData, map };
+	}
+	undoable->save(); // marks the map changed too
+	layers->m_mapFormatData = text.c_str();
+	if ( map == nullptr )
+		Map_SetModified( g_map, true );
+}
+// on load, as Hammer: the map was saved cordoning, so the first active cordon is shown as the region
+static void Cordons_applyOnLoad(){
+	bool active;
+	for ( const Cordon& c : Cordons_read( active ) )
+		if ( active && c.active ) {
+			Map_RegionBounds( aabb_for_minmax( c.mins, c.maxs ) );
+			globalOutputStream() << "cordon \"" << c.name.c_str() << "\" is active: shown as the region (Region > Off to see all)\n";
+			return;
+		}
+}
+static void CordonsDialog(){
+	bool active;
+	std::vector<Cordon> cordons = Cordons_read( active );
+	QDialog dialog( MainFrame_getWindow(), Qt::Dialog | Qt::WindowCloseButtonHint );
+	dialog.setWindowTitle( "Cordons" );
+	auto *grid = new QGridLayout( &dialog );
+	auto *toggle = new QCheckBox( "Cordoning on (compile and show only the active cordons)" );
+	toggle->setChecked( active );
+	grid->addWidget( toggle, 0, 0, 1, 4 );
+	auto *tree = new QTreeWidget;
+	tree->setColumnCount( 3 );
+	tree->setHeaderLabels( { "Name (check: active)", "Mins", "Maxs" } );
+	tree->setRootIsDecorated( false );
+	grid->addWidget( tree, 1, 0, 1, 4 );
+	const auto vecText = []( const Vector3& v ){ return QString( "%1 %2 %3" ).arg( v[0] ).arg( v[1] ).arg( v[2] ); };
+	const auto addRow = [&]( const Cordon& c ){
+		auto *item = new QTreeWidgetItem( tree, { c.name.c_str(), vecText( c.mins ), vecText( c.maxs ) } );
+		item->setFlags( item->flags() | Qt::ItemIsEditable | Qt::ItemIsUserCheckable );
+		item->setCheckState( 0, c.active ? Qt::Checked : Qt::Unchecked );
+		return item;
+	};
+	for ( const Cordon& c : cordons )
+		addRow( c );
+	const auto rowCordon = []( QTreeWidgetItem* item ){
+		Cordon c;
+		c.name = item->text( 0 ).toStdString();
+		c.active = item->checkState( 0 ) == Qt::Checked;
+		std::sscanf( item->text( 1 ).toLatin1().constData(), "%f %f %f", &c.mins[0], &c.mins[1], &c.mins[2] );
+		std::sscanf( item->text( 2 ).toLatin1().constData(), "%f %f %f", &c.maxs[0], &c.maxs[1], &c.maxs[2] );
+		return c;
+	};
+	auto *add = new QPushButton( "Add from Selection" );
+	add->setToolTip( "a new cordon around the selection, or 1024 units around the origin" );
+	QObject::connect( add, &QPushButton::clicked, [&]{
+		Cordon c;
+		if ( GlobalSelectionSystem().countSelected() != 0 ) {
+			const AABB box = GlobalSelectionSystem().getBoundsSelected();
+			c.mins = box.origin - box.extents, c.maxs = box.origin + box.extents;
+		}
+		tree->setCurrentItem( addRow( c ) );
+	} );
+	auto *remove = new QPushButton( "Delete" );
+	QObject::connect( remove, &QPushButton::clicked, [&]{ delete tree->currentItem(); } );
+	auto *show = new QPushButton( "Show as Region" );
+	show->setToolTip( "hide everything outside the chosen cordon (Region > Off shows it all again)" );
+	QObject::connect( show, &QPushButton::clicked, [&]{
+		if ( QTreeWidgetItem* item = tree->currentItem() ) {
+			const Cordon c = rowCordon( item );
+			Map_RegionBounds( aabb_for_minmax( c.mins, c.maxs ) );
+			SceneChangeNotify();
+		}
+	} );
+	grid->addWidget( add, 2, 0 );
+	grid->addWidget( remove, 2, 1 );
+	grid->addWidget( show, 2, 2 );
+	auto *buttons = new QDialogButtonBox( QDialogButtonBox::Ok | QDialogButtonBox::Cancel );
+	QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
+	QObject::connect( buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject );
+	grid->addWidget( buttons, 3, 0, 1, 4 );
+	dialog.resize( 640, 320 );
+	if ( dialog.exec() != QDialog::Accepted )
+		return;
+	cordons.clear();
+	for ( int i = 0; i < tree->topLevelItemCount(); ++i )
+		cordons.push_back( rowCordon( tree->topLevelItem( i ) ) );
+	Cordons_write( cordons, toggle->isChecked() );
+}
 
 #include "preferencesystem.h"
 
@@ -2460,6 +2663,7 @@ void Map_Construct(){
 	GlobalCommands_insert( "RegionOff", makeCallbackF( RegionOff ) );
 	GlobalCommands_insert( "RegionSetXY", makeCallbackF( RegionXY ) );
 	GlobalCommands_insert( "RegionSetBrush", makeCallbackF( RegionBrush ) );
+	GlobalCommands_insert( "Cordons", makeCallbackF( CordonsDialog ) );
 	//GlobalCommands_insert( "RegionSetSelection", makeCallbackF( RegionSelected ), QKeySequence( "Ctrl+Shift+R" ) );
 	GlobalToggles_insert( "RegionSetSelection", makeCallbackF( RegionSelected ), ToggleItem::AddCallbackCaller( g_region_item ), QKeySequence( "Ctrl+Shift+R" ) );
 

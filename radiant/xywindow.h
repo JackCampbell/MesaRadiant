@@ -29,6 +29,12 @@
 #include "map.h"
 
 #include "qerplugin.h"
+#include <functional>
+
+// the next left click in a 2D view goes to `pick` (the grid snapped point; its `depthAxis` coordinate, the view's depth, is
+// unknown) instead of the view's tools; an empty function cancels
+void XYWnd_pickPoint( std::function<void( const Vector3& point, int depthAxis )> pick );
+bool XYWnd_pickingPoint();
 
 extern bool g_bCamEntityMenu;
 
@@ -260,6 +266,8 @@ struct xywindow_globals_t
 	Vector3 color_camera = { 0, 0, 1 };
 
 	bool m_bNoStipple = true;
+	bool m_bDepthClip = false; // 2D shows only what lies within m_depthClip of the camera along the view's depth axis
+	int m_depthClip = 256;
 };
 
 extern xywindow_globals_t g_xywindow_globals;

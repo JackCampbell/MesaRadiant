@@ -116,9 +116,16 @@ public:
 	bool fixedsize;
 	bool unknown;               // wasn't found in source
 	bool miscmodel_is;			// also definable via model attribute presence in xml .ent definition
+	bool lightprop_is;
+	bool decal_is;				// FGD decal(): infodecal, draws its "texture" material on the nearest brush face
+	bool sprite_is;				// FGD sprite(): env_sprite, draws its "model" sprite facing the camera
+	bool overlay_is;			// FGD overlay(): info_overlay, draws its "material" on the quad of its Basis/uv keys			// FGD lightprop(): light_spot, keys use vrad's inverted pitch with "pitch" overriding "angles"
 	bool quadbounds;			// erysdren: Source Engine specific hack
 	bool instance;				// erysdren: does this class represent an instance?
 	CopiedString m_miscmodel_key;
+	std::vector<CopiedString> m_spheres;  // FGD sphere(key): radius keys drawn while selected
+	std::vector<CopiedString> m_lines;    // FGD line(color, targetname, key): entities the key names, linked while selected
+	CopiedString m_wireboxMins, m_wireboxMaxs; // FGD wirebox(mins, maxs): a box of those keys around the origin
 	bool has_angles;			// definable via "angle"/"angles"/"direction" attribute presence in xml .ent definition, only affects rendering of group entities angles arrow now
 	bool has_angles_key;		// definable via "angles" attribute presence in xml .ent definition, enables angles support for EclassModel (only angle by default)
 	bool has_direction_key;		// definable via "direction" attribute presence in xml .ent definition, enables -1/-2 angle support for EclassModel, GenericEntity
@@ -142,6 +149,7 @@ public:
 	struct FlagList {
 		std::string displayName;
 		std::array<Flag, MAX_FLAGS> flags;
+		uint64_t defaults = 0; ///< the FGD flags marked : 1, a new entity's value
 	};
 
 	// typedef std::pair<std::string, const EntityClassAttribute*> Flag;
@@ -150,6 +158,7 @@ public:
 	std::unordered_map<std::string, FlagList> flags;
 
 	CopiedString m_modelpath;
+	CopiedString m_spritepath;	// FGD iconsprite(), as a shader name; drawn as a billboard by GenericEntity
 	CopiedString m_skin;
 
 	void ( *free )( EntityClass* );
@@ -202,6 +211,17 @@ public:
 	}
 };
 
+// whether its angle shows as an arrow: a class with defined keys (an FGD's) only when one is angles or angle,
+// func_areaportal and the like have none
+inline bool EntityClass_showsAngle( const EntityClass& entityClass ){
+	if ( entityClass.m_attributes.empty() )
+		return entityClass.has_angles;
+	for ( const auto& [ k, attr ] : entityClass.m_attributes )
+		if ( string_equal_nocase( k.c_str(), "angles" ) || string_equal_nocase( k.c_str(), "angle" ) )
+			return true;
+	return false;
+}
+
 inline const char* EntityClass_valueForKey( const EntityClass& entityClass, const char* key ){
 	for ( const auto& [ k, attr ] : entityClass.m_attributes )
 	{
@@ -213,11 +233,21 @@ inline const char* EntityClass_valueForKey( const EntityClass& entityClass, cons
 }
 
 inline EntityClassAttributePair& EntityClass_insertInput( EntityClass& entityClass, const char* key, const EntityClassAttribute& attribute = EntityClassAttribute() ){
+	for ( auto& pair : entityClass.m_inputs ) // defined again (a base class and the class): the later one replaces it
+		if ( string_equal_nocase( pair.first.c_str(), key ) ) {
+			pair.second = attribute;
+			return pair;
+		}
 	entityClass.m_inputs.push_back( EntityClassAttributePair( key, attribute ) );
 	return entityClass.m_inputs.back();
 }
 
 inline EntityClassAttributePair& EntityClass_insertOutput( EntityClass& entityClass, const char* key, const EntityClassAttribute& attribute = EntityClassAttribute() ){
+	for ( auto& pair : entityClass.m_outputs ) // defined again (a base class and the class): the later one replaces it
+		if ( string_equal_nocase( pair.first.c_str(), key ) ) {
+			pair.second = attribute;
+			return pair;
+		}
 	entityClass.m_outputs.push_back( EntityClassAttributePair( key, attribute ) );
 	return entityClass.m_outputs.back();
 }
@@ -332,6 +362,10 @@ inline EntityClass* Eclass_Alloc(){
 	e->fixedsize = false;
 	e->unknown = false;
 	e->miscmodel_is = false;
+	e->lightprop_is = false;
+	e->decal_is = false;
+	e->sprite_is = false;
+	e->overlay_is = false;
 	e->quadbounds = false;
 	e->instance = false;
 	e->m_miscmodel_key = "model";

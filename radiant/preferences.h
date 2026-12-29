@@ -45,6 +45,9 @@ class PreferencesPage
 public:
 	PreferencesPage( Dialog& dialog, QGridLayout* grid ) : m_dialog( dialog ), m_grid( grid ){
 	}
+	QGridLayout* grid() const { // for a widget the append* helpers do not cover
+		return m_grid;
+	}
 	QCheckBox* appendCheckBox( const char* name, const char* flag, bool& data ){
 		return m_dialog.addCheckBox( m_grid, name, flag, data );
 	}

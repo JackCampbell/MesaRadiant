@@ -51,6 +51,12 @@ void GlobalShortcuts_foreach( Functor& functor ){
 		functor( name.c_str(), shortcut.accelerator );
 }
 
+// a key changed while running (the Q3Radiant keys); null: back to the built-in key. The caller reconnects it
+void GlobalShortcuts_setKey( const char* name, const QKeySequence* key ){
+	if ( auto i = g_shortcuts.find( name ); i != g_shortcuts.end() )
+		i->second.accelerator = key != nullptr ? *key : i->second.accelerator_default;
+}
+
 void GlobalShortcuts_register( const char* name, int type ){
 	Shortcuts::iterator i = g_shortcuts.find( name );
 	if ( i != g_shortcuts.end() ) {

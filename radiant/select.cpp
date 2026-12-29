@@ -20,6 +20,7 @@
  */
 
 #include "select.h"
+#include "entity.h"
 
 #include "debugging/debugging.h"
 
@@ -1386,7 +1387,7 @@ void Selection_Clone(){
 
 		Scene_Clone_Selected( GlobalSceneGraph(), false );
 
-		if( g_bNudgeAfterClone ){
+		if( g_bNudgeAfterClone || CamWnd_q3Controls() ){ // Q3Radiant: the clone moves a grid step right and down
 			NudgeSelection( eNudgeRight, GetGridSize(), GlobalXYWnd_getCurrentViewType() );
 			NudgeSelection( eNudgeDown, GetGridSize(), GlobalXYWnd_getCurrentViewType() );
 		}
@@ -1407,9 +1408,28 @@ void Selection_Clone_MakeUnique(){
 }
 
 // called when the escape key is used (either on the main window or on an inspector)
+// only entities selected: their vertex mode handles (ladder, door, light_spot, overlay) are left with one Escape
+static bool Selection_onlyEntities(){
+	class Visitor : public SelectionSystem::Visitor
+	{
+	public:
+		mutable bool m_primitive = false;
+		void visit( scene::Instance& instance ) const override {
+			m_primitive |= Node_isBrush( instance.path().top() ) || Node_isPatch( instance.path().top() );
+		}
+	} visitor;
+	GlobalSelectionSystem().foreachSelected( visitor );
+	return !visitor.m_primitive;
+}
+
 void Selection_Deselect(){
 	if ( GlobalSelectionSystem().Mode() == SelectionSystem::eComponent ) {
-		if ( GlobalSelectionSystem().countSelectedComponents() != 0 ) {
+		if ( Selection_onlyEntities() ) {
+			GlobalSelectionSystem().setSelectedAllComponents( false );
+			SelectionSystem_DefaultMode();
+			ComponentModeChanged();
+		}
+		else if ( GlobalSelectionSystem().countSelectedComponents() != 0 ) {
 			GlobalSelectionSystem().setSelectedAllComponents( false );
 		}
 		else
@@ -1879,13 +1899,14 @@ void Select_registerCommands(){
 	GlobalCommands_insert( "RepeatTransforms", makeCallbackF( +[](){ GlobalSelectionSystem().repeatTransforms(); } ), QKeySequence( "Ctrl+R" ) );
 	GlobalCommands_insert( "ResetTransforms", makeCallbackF( +[](){ GlobalSelectionSystem().resetTransforms(); } ), QKeySequence( "Alt+R" ) );
 //	GlobalCommands_insert( "ParentSelection", makeCallbackF( Scene_parentSelected ) );
-	GlobalCommands_insert( "UnSelectSelection2", makeCallbackF( Selection_Deselect ), QKeySequence( "Escape" ) );
+	// Escape turns a placing tool (entity, decal, overlay) off first, then deselects
+	GlobalCommands_insert( "UnSelectSelection2", makeCallbackF( +[]{ if ( !EntityPlace_cancel() ) Selection_Deselect(); } ), QKeySequence( "Escape" ) );
 	GlobalCommands_insert( "UnSelectSelection", makeCallbackF( Selection_Deselect ), QKeySequence( "C" ) );
 	GlobalCommands_insert( "InvertSelection", makeCallbackF( Select_Invert ), QKeySequence( "I" ) );
 	GlobalCommands_insert( "SelectInside", makeCallbackF( Select_Inside ) );
 	GlobalCommands_insert( "SelectTouching", makeCallbackF( Select_Touching ) );
 	GlobalCommands_insert( "ExpandSelectionToPrimitives", makeCallbackF( Scene_ExpandSelectionToPrimitives ), QKeySequence( "Ctrl+E" ) );
-	GlobalCommands_insert( "ExpandSelectionToEntities", makeCallbackF( Scene_ExpandSelectionToEntities ), QKeySequence( "Shift+E" ) );
+	GlobalCommands_insert( "ExpandSelectionToEntities", makeCallbackF( Scene_ExpandSelectionToEntities ) ); // Shift+E is Place Entity
 	GlobalCommands_insert( "SelectConnectedEntities", makeCallbackF( SelectConnectedEntities ), QKeySequence( "Ctrl+Shift+E" ) );
 
 	GlobalCommands_insert( "ArbitraryRotation", makeCallbackF( DoRotateDlg ), QKeySequence( "Shift+R" ) );

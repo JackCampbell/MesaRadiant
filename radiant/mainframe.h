@@ -129,9 +129,7 @@ public:
 	EViewStyle CurrentStyle(){
 		return m_nCurrentStyle;
 	}
-	bool FloatingGroupDialog(){
-		return CurrentStyle() == eFloating || CurrentStyle() == eSplit;
-	}
+	bool FloatingGroupDialog(); // the console and textures are group dialog pages, not main window panes
 };
 
 extern MainFrame* g_pParentWnd;

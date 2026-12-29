@@ -36,6 +36,8 @@
 #include "qerplugin.h"
 #include "namespace.h"
 #include "modelskin.h"
+#include "ibrush.h"
+#include "ishaders.h"
 
 #include "typesystem.h"
 
@@ -55,8 +57,17 @@ class EntityDependencies :
 	public GlobalFilterModuleRef,
 	public GlobalPreferenceSystemModuleRef,
 	public GlobalNamespaceModuleRef,
-	public GlobalModelSkinCacheModuleRef
+	public GlobalModelSkinCacheModuleRef,
+	public GlobalBrushModuleRef,  // infodecal finds the face it sits on
+	public GlobalShadersModuleRef, // and the decal material's $decalscale
+	public GlobalEntityClassManagerModuleRef // npc_maker draws its NPCType's model
 {
+public:
+	EntityDependencies() :
+		GlobalBrushModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "brushtypes" ) ),
+		GlobalShadersModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "shaders" ) ),
+		GlobalEntityClassManagerModuleRef( GlobalRadiant().getRequiredGameDescriptionKeyValue( "entityclass" ) ){
+	}
 };
 
 class EntityQ3API : public TypeSystemRef

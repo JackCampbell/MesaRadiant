@@ -622,6 +622,9 @@ inline Plane3 Plane3_applyTransform( const Plane3& plane, const Matrix4& matrix 
 	return plane3_transformed_affine_full( plane, matrix );
 }
 
+using PlanePoints = std::array<DoubleVector3, 3>;
+void Disp_mirror( CopiedString& extra, const PlanePoints& now ); // displacement.cpp
+
 class FacePlane
 {
 	PlanePoints m_planepts;
@@ -629,6 +632,7 @@ class FacePlane
 	Plane3 m_plane;
 public:
 	Vector3 m_funcStaticOrigin;
+	bool m_reversed = false; // points 0 and 2 swapped since the face's displacement plane was stored (a mirror)
 
 	static EBrushType m_type;
 
@@ -667,7 +671,7 @@ public:
 
 	FacePlane() : m_funcStaticOrigin( 0, 0, 0 ){
 	}
-	FacePlane( const FacePlane& other ) : m_funcStaticOrigin( 0, 0, 0 ){
+	FacePlane( const FacePlane& other ) : m_funcStaticOrigin( 0, 0, 0 ), m_reversed( other.m_reversed ){
 		if ( !isDoom3Plane() ) {
 			m_planepts = other.m_planepts;
 			MakePlane();
@@ -696,6 +700,7 @@ public:
 	void reverse(){
 		if ( !isDoom3Plane() ) {
 			vector3_swap( m_planepts[0], m_planepts[2] );
+			m_reversed = !m_reversed;
 			MakePlane();
 		}
 		else
@@ -885,7 +890,11 @@ public:
 	virtual void connectivityChanged() = 0;
 	virtual void shaderChanged() = 0;
 	virtual void evaluateTransform() = 0;
+	virtual void displacementsChanged() = 0;
 };
+
+// bumped whenever code changes a Face's m_extra, so displacement meshes look again
+inline std::size_t g_dispGeneration = 0;
 
 class Face final :
 	public OpenGLRenderable,
@@ -901,14 +910,17 @@ class Face final :
 		FacePlane::SavedState m_planeState;
 		FaceTexdef::SavedState m_texdefState;
 		FaceShader::SavedState m_shaderState;
+		CopiedString m_extra; // displacement edits undo with the face
 
-		SavedState( const Face& face ) : m_planeState( face.getPlane() ), m_texdefState( face.getTexdef() ), m_shaderState( face.getShader() ){
+		SavedState( const Face& face ) : m_planeState( face.getPlane() ), m_texdefState( face.getTexdef() ), m_shaderState( face.getShader() ), m_extra( face.m_extra ){
 		}
 
 		void exportState( Face& face ) const {
 			m_planeState.exportState( face.getPlane() );
 			m_shaderState.exportState( face.getShader() );
 			m_texdefState.exportState( face.getTexdef() );
+			face.m_extra = m_extra;
+			++g_dispGeneration;
 		}
 
 		void release() override {
@@ -922,7 +934,47 @@ public:
 
 	PlanePoints m_move_planepts;
 	PlanePoints m_move_planeptsTransformed;
+	int m_id = 0; // VMF side id, kept so info_overlay / env_cubemap "sides" survive a save
+	CopiedString m_extra; // VMF side data the editor doesn't edit (dispinfo, smoothing_groups...), as KeyValues text, written back as read
+	struct DispMesh // m_extra's dispinfo as drawn, for the winding, plane and texture it was built for
+	{
+		const char* extra = nullptr;
+		std::size_t size = 0;
+		std::size_t generation = 0;
+		std::string text; // m_extra as built: an edit can reuse the old text's memory
+		DoubleVector3 corners[4], plane[3];
+		Vector2 texcoords[4];
+		bool valid = false;
+		std::vector<Vector3> points, normals;
+		std::vector<Vector2> st;
+		std::vector<unsigned int> indices, lines;
+		std::vector<float> layers[3]; // how much of blend textures 2..4 lies over the first, 0..1, per vertex
+		bool multiblend = false;
+	};
+	// the displacement's surface where the face is now, null when it has none
+	const DispMesh* displacementMesh() const;
+	// m_extra's displacement was edited: the brush's bounds grow or shrink with the terrain
+	void displacementChanged(){
+		m_observer->displacementsChanged();
+	}
+	bool isDisplacement() const {
+		return std::strstr( m_extra.c_str(), "dispinfo" ) != nullptr;
+	}
+	void renderDisplacementWire() const;
+	class DispWire : public OpenGLRenderable
+	{
+		const Face& m_face;
+	public:
+		DispWire( const Face& face ) : m_face( face ){
+		}
+		void render( RenderStateFlags state ) const override {
+			m_face.renderDisplacementWire();
+		}
+	};
+	const DispWire m_dispWire{ *this };
 private:
+	mutable DispMesh m_disp;
+	bool renderDisplacement( RenderStateFlags state ) const;
 	FacePlane m_plane;
 	FacePlane m_planeTransformed;
 	FaceShader m_shader;
@@ -981,6 +1033,8 @@ public:
 	Face( const Face& other, FaceObserver* observer ) :
 		m_refcount( 0 ),
 		m_move_planepts( other.m_move_planepts ),
+		m_id( other.m_id ), // also brush copies: the VMF writer gives repeated ids new ones
+		m_extra( other.m_extra ),
 		m_shader( other.m_shader.getShader(), other.m_shader.m_flags ),
 		m_texdef( m_shader, other.getTexdef().normalised() ),
 		m_observer( observer ),
@@ -1022,7 +1076,8 @@ public:
 	}
 
 	void render( RenderStateFlags state ) const override {
-		Winding_Draw( m_winding, m_planeTransformed.plane3().normal(), state );
+		if ( !renderDisplacement( state ) )
+			Winding_Draw( m_winding, m_planeTransformed.plane3().normal(), state );
 	}
 
 	void updateFiltered() override {
@@ -1068,11 +1123,13 @@ public:
 
 	void flipWinding(){
 		m_plane.reverse();
+		m_plane.m_reversed = false; // csg's new faces: not a mirror
 		planeChanged();
 	}
 
 	bool intersectVolume( const VolumeTest& volume, const Matrix4& localToWorld ) const {
-		return volume.TestPlane( Plane3( plane3().normal(), -plane3().dist() ), localToWorld );
+		// a displacement leaves its plane: from behind the plane (down in a valley) its surface still faces the camera
+		return isDisplacement() || volume.TestPlane( Plane3( plane3().normal(), -plane3().dist() ), localToWorld );
 	}
 
 	void render( Renderer& renderer, const Matrix4& localToWorld ) const {
@@ -1133,9 +1190,16 @@ public:
 		m_move_planeptsTransformed = m_move_planepts;
 		m_texdefTransformed = m_texdef.m_projection;
 	}
+	// a mirror: the displacement is rewritten for the mirrored face, as Hammer's CMapDisp::DoTransform does it
+	void dispFollowReverse(){
+		if ( m_plane.m_reversed && isDisplacement() )
+			Disp_mirror( m_extra, m_plane.planePoints() );
+		m_plane.m_reversed = m_planeTransformed.m_reversed = false;
+	}
 	void freezeTransform(){
 		undoSave();
 		m_plane = m_planeTransformed;
+		dispFollowReverse();
 		m_move_planepts = m_move_planeptsTransformed;
 		m_texdef.m_projection = m_texdefTransformed;
 	}
@@ -1178,7 +1242,10 @@ public:
 	}
 
 	void testSelect( SelectionTest& test, SelectionIntersection& best ){
-		Winding_testSelect( m_winding, test, best, m_plane.getPlanePoints() );
+		if ( const DispMesh* mesh = displacementMesh() )
+			test.TestTriangles( VertexPointer( &mesh->points.data()->x(), sizeof( Vector3 ) ), IndexPointer( mesh->indices.data(), mesh->indices.size() ), best );
+		else
+			Winding_testSelect( m_winding, test, best, m_plane.getPlanePoints() );
 	}
 
 	void testSelect_centroid( SelectionTest& test, SelectionIntersection& best ) const {
@@ -1610,6 +1677,7 @@ private:
 
 	mutable bool m_planeChanged;   // b-rep evaluation required
 	mutable bool m_transformChanged;   // transform evaluation required
+	bool m_transformEvaluating = false; // re-entry guard of evaluateTransform()
 	bool m_BRep_evaluation = false; //mutex for invalidation
 // ----
 
@@ -1811,10 +1879,14 @@ public:
 	typedef MemberCaller<Brush, void(), &Brush::transformChanged> TransformChangedCaller;
 
 	void evaluateTransform() override {
-		if ( m_transformChanged ) {
+		// guarded: a face transform notifies observers, and one asking for the brush's planes re-entered here mid-loop,
+		// re-applying the matrix to the faces already moved (a dragged brush went twice as far)
+		if ( m_transformChanged && !m_transformEvaluating ) {
+			m_transformEvaluating = true;
 			revertTransform();
 			m_evaluateTransform();
 			m_transformChanged = false;
+			m_transformEvaluating = false;
 		}
 	}
 	const Matrix4& localToParent() const override {
@@ -1823,13 +1895,33 @@ public:
 	void aabbChanged(){
 		m_boundsChanged();
 	}
+	// includes the displacement terrain, which can rise far out of the brush: the scene culls on these bounds first
 	const AABB& localAABB() const override {
 		evaluateBRep();
-		return m_aabb_local;
+		return aabbWithDisplacements();
+	}
+	// the faces' displacement data changed (a map loaded them, a tool edited them)
+	void displacementsChanged() override {
+		m_aabbDispGeneration = std::size_t( -1 );
+		aabbChanged();
 	}
 
 	VolumeIntersectionValue intersectVolume( const VolumeTest& test, const Matrix4& localToWorld ) const override {
-		return test.TestAABB( m_aabb_local, localToWorld );
+		return test.TestAABB( aabbWithDisplacements(), localToWorld );
+	}
+	// the brush bounds grown by its displacement surfaces, for culling: terrain rises and sinks far out of the brush
+	mutable AABB m_aabb_disp;
+	mutable std::size_t m_aabbDispGeneration = std::size_t( -1 );
+	const AABB& aabbWithDisplacements() const {
+		if ( m_aabbDispGeneration != g_dispGeneration ) {
+			m_aabbDispGeneration = g_dispGeneration;
+			m_aabb_disp = m_aabb_local;
+			for ( const auto& face : m_faces )
+				if ( const Face::DispMesh* mesh = face->displacementMesh() )
+					for ( const Vector3& point : mesh->points )
+						aabb_extend_by_point_safe( m_aabb_disp, point );
+		}
+		return m_aabb_disp;
 	}
 
 	void renderComponents( SelectionSystem::EComponentMode mode, Renderer& renderer, const VolumeTest& volume, const Matrix4& localToWorld ) const {
@@ -2489,6 +2581,7 @@ private:
 
 		{
 			m_aabb_local = AABB();
+			m_aabbDispGeneration = std::size_t( -1 );
 
 			if( m_faces.size() != 0 )
 				m_faces[0]->plane3(); //force evaluateTransform() first, as m_faces is changed during vertexModeTransform
@@ -3627,8 +3720,12 @@ public:
 
 		m_lightList->evaluateLights();
 
+		// a displacement brush shows only its displacements, as in Hammer; vbsp drops the other faces
+		const bool displacement = isDisplacement();
 		for ( const auto& fi : m_faceInstances )
 		{
+			if ( displacement && !fi.getFace().isDisplacement() )
+				continue;
 			renderer.setLights( fi.m_lights );
 			fi.render( renderer, volume, localToWorld );
 		}
@@ -3636,12 +3733,22 @@ public:
 		renderComponentsSelected( renderer, volume, localToWorld );
 	}
 
+	// has a displacement: then only its displacements are drawn and picked, as in Hammer
+	bool isDisplacement() const {
+		return std::ranges::any_of( m_faceInstances, []( const FaceInstance& fi ){ return fi.getFace().isDisplacement(); } );
+	}
+
 	void renderWireframe( Renderer& renderer, const VolumeTest& volume, const Matrix4& localToWorld ) const {
 		//renderCommon( renderer, volume );
 
 		evaluateViewDependent( volume, localToWorld );
 
-		if ( m_render_wireframe.m_size != 0 ) {
+		if ( isDisplacement() ) {
+			for ( const auto& fi : m_faceInstances )
+				if ( fi.getFace().isDisplacement() )
+					renderer.addRenderable( fi.getFace().m_dispWire, localToWorld );
+		}
+		else if ( m_render_wireframe.m_size != 0 ) {
 			renderer.addRenderable( m_render_wireframe, localToWorld );
 		}
 
@@ -3672,9 +3779,11 @@ public:
 		test.BeginMesh( localToWorld() );
 
 		SelectionIntersection best;
+		const bool displacement = isDisplacement();
 		for ( auto& fi : m_faceInstances )
 		{
-			fi.testSelect( test, best );
+			if ( !displacement || fi.getFace().isDisplacement() )
+				fi.testSelect( test, best );
 		}
 		if ( best.valid() ) {
 			selector.addIntersection( best );
@@ -3714,9 +3823,11 @@ public:
 		case SelectionSystem::eFace:
 			{
 				if ( test.getVolume().fill() ) {
+					const bool displacement = isDisplacement();
 					for ( auto& fi : m_faceInstances )
 					{
-						fi.testSelect( selector, test );
+						if ( !displacement || fi.getFace().isDisplacement() )
+							fi.testSelect( selector, test );
 					}
 				}
 				else

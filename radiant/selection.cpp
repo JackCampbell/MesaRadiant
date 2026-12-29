@@ -43,6 +43,7 @@
 #include "renderer.h"
 #include "stream/stringstream.h"
 #include "eclasslib.h"
+#include "entitylib.h"
 #include "generic/bitfield.h"
 #include "generic/static.h"
 #include "pivot.h"
@@ -3691,9 +3692,78 @@ public:
 	}
 };
 
+template<typename F>
+struct LambdaGraphWalker : public scene::Graph::Walker
+{
+	const F& f;
+	LambdaGraphWalker( const F& f ) : f( f ){}
+	bool pre( const scene::Path& path, scene::Instance& instance ) const override { return f( path, instance ); }
+};
+template<typename F>
+struct LambdaSelectionVisitor : public SelectionSystem::Visitor
+{
+	const F& f;
+	LambdaSelectionVisitor( const F& f ) : f( f ){}
+	void visit( scene::Instance& instance ) const override { f( instance ); }
+};
+
+// Source "parentname": entities parented (recursively) to one of `names` follow its rotation.
+// ponytail: scans all entities per call, O(entities) per rotate step; index by targetname if huge maps lag
+void Scene_Rotate_ParentnameChildren( std::vector<CopiedString> names, const Quaternion& rotation, const Vector3& world_pivot, bool freeze ){
+	std::vector<std::pair<scene::Instance*, Entity*>> entities;
+	Scene_forEachEntity( [&]( scene::Instance& instance ){
+		entities.emplace_back( &instance, Node_getEntity( instance.path().top() ) );
+	} );
+
+	const rotate_selected rotate( rotation, world_pivot );
+	std::set<scene::Instance*> done;
+	const auto visit = [&]( scene::Instance& instance ){
+		rotate.visit( instance );
+		if ( freeze )
+			if ( Transformable* transform = Instance_getTransformable( instance ) )
+				transform->freezeTransform();
+	};
+
+	for ( std::size_t i = 0; i < names.size(); ++i ) { // grows while walking down the chain
+		for ( auto [instance, entity] : entities ) {
+			std::string parent = entity->getKeyValue( "parentname" );
+			parent = parent.substr( 0, parent.find( ',' ) ); // "name,attachment"
+			if ( parent.empty() || !string_equal_nocase( parent.c_str(), names[i].c_str() )
+			     || Instance_isSelected( *instance ) || instance->childSelected() // already transformed with the selection
+			     || !done.insert( instance ).second )
+				continue;
+			if ( entity->isContainer() ) { // brush entity: rotate its primitives
+				const auto primitive = [&]( const scene::Path& path, scene::Instance& child ){
+					if ( path.size() > instance->path().size() )
+						visit( child );
+					return true;
+				};
+				GlobalSceneGraph().traverse_subgraph( LambdaGraphWalker( primitive ), instance->path() );
+			}
+			else
+				visit( *instance );
+			if ( !string_empty( entity->getKeyValue( "targetname" ) ) )
+				names.emplace_back( entity->getKeyValue( "targetname" ) );
+		}
+	}
+}
+
 void Scene_Rotate_Selected( scene::Graph& graph, const Quaternion& rotation, const Vector3& world_pivot ){
 	if ( GlobalSelectionSystem().countSelected() != 0 ) {
 		GlobalSelectionSystem().foreachSelected( rotate_selected( rotation, world_pivot ) );
+
+		std::vector<CopiedString> names; // targetnames of rotated entities, or of the entity owning rotated brushes
+		const auto collect = [&]( scene::Instance& instance ){
+			const scene::Path& path = instance.path();
+			Entity* entity = Node_getEntity( path.top() );
+			if ( entity == 0 && path.size() > 2 )
+				entity = Node_getEntity( path.parent() );
+			if ( entity != 0 && !string_empty( entity->getKeyValue( "targetname" ) ) )
+				names.emplace_back( entity->getKeyValue( "targetname" ) );
+		};
+		GlobalSelectionSystem().foreachSelected( LambdaSelectionVisitor( collect ) );
+		if ( !names.empty() )
+			Scene_Rotate_ParentnameChildren( std::move( names ), rotation, world_pivot, false );
 	}
 }
 
@@ -4235,6 +4305,82 @@ testSelect_unselected_scene_point( const View& view, const DeviceVector device_p
 			selector.face() != nullptr? selector.face()->plane3() : std::optional<Plane3>() };
 	}
 	return {};
+}
+
+// nearest non-brush (model, entity) surface under a camera pixel, for the place tools
+std::optional<Vector3> Scene_pickModel( const View& view, float x, float y, int width, int height ){
+	class Walker : public scene::Graph::Walker {
+		ScenePointSelector& m_selector;
+		SelectionTest& m_test;
+	public:
+		Walker( ScenePointSelector& selector, SelectionTest& test ) : m_selector( selector ), m_test( test ){}
+		bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+			if( Instance_getBrush( instance ) == nullptr )
+				if( SelectionTestable* testable = Instance_getSelectionTestable( instance ) )
+					testable->testSelect( m_selector, m_test );
+			return true;
+		}
+	};
+	const DeviceVector point( x / width * 2 - 1, 1 - y / height * 2 ), epsilon( 2.f / width, 2.f / height );
+	View scissored( view );
+	ConstructSelectionTest( scissored, SelectionBoxForPoint( point, epsilon ) );
+	SelectionVolume test( scissored );
+	ScenePointSelector selector;
+	Scene_forEachVisible( GlobalSceneGraph(), scissored, Walker( selector, test ) );
+	if( !selector.isSelected() )
+		return {};
+	return Vector3( vector4_projected( matrix4_transformed_vector4( matrix4_full_inverse( scissored.GetViewMatrix() ), Vector4( 0, 0, selector.best().depth(), 1 ) ) ) );
+}
+
+// the named entity under a camera pixel: its own surface (model, sprite, box) or one of its brushes, nearest first
+Entity* Scene_pickNamedEntity( const View& view, float x, float y, int width, int height ){
+	class Walker : public scene::Graph::Walker {
+		SelectionTest& m_test;
+	public:
+		mutable SelectionIntersection m_best;
+		mutable Entity* m_entity = nullptr;
+		Walker( SelectionTest& test ) : m_test( test ){}
+		bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+			Entity* entity = Node_getEntity( path.top() );
+			if ( entity == nullptr && path.size() > 1 )
+				entity = Node_getEntity( path.parent() ); // a brush of a brush entity
+			// any entity but the world: an unnamed one gets a name from the picker; not an unnamed one inside a
+			// func_instance's map (its name would not be saved)
+			if ( entity == nullptr || string_equal( entity->getClassName(), "worldspawn" ) )
+				return true;
+			if ( string_empty( entity->getKeyValue( "targetname" ) ) )
+				for ( std::size_t i = 1; i + 1 < path.size(); ++i )
+					if ( const Entity* outer = Node_getEntity( path[i] ); outer != nullptr && outer != entity && outer->getEntityClass().instance )
+						return true;
+			if ( SelectionTestable* testable = Instance_getSelectionTestable( instance ) ) {
+				ScenePointSelector selector;
+				testable->testSelect( selector, m_test );
+				if ( selector.isSelected() && SelectionIntersection_closer( selector.best(), m_best ) ) {
+					m_best = selector.best();
+					m_entity = entity;
+				}
+			}
+			if ( Node_getEntity( path.top() ) != nullptr ) { // a point entity's box, used when no geometry is hit: an open model seen from above
+				SelectionIntersection box;
+				m_test.BeginMesh( g_matrix4_identity );
+				aabb_testselect( instance.worldAABB(), m_test, box );
+				if ( box.valid() && SelectionIntersection_closer( box, m_boxBest ) ) {
+					m_boxBest = box;
+					m_boxEntity = entity;
+				}
+			}
+			return true;
+		}
+		mutable SelectionIntersection m_boxBest;
+		mutable Entity* m_boxEntity = nullptr;
+	};
+	const DeviceVector point( x / width * 2 - 1, 1 - y / height * 2 ), epsilon( 4.f / width, 4.f / height );
+	View scissored( view );
+	ConstructSelectionTest( scissored, SelectionBoxForPoint( point, epsilon ) );
+	SelectionVolume test( scissored );
+	Walker walker( test );
+	Scene_forEachVisible( GlobalSceneGraph(), scissored, walker );
+	return walker.m_entity != nullptr ? walker.m_entity : walker.m_boxEntity;
 }
 
 std::optional<Vector3> AABB_TestPoint( const View& view, const DeviceVector device_point, const DeviceVector device_epsilon, const AABB& aabb ){
@@ -7067,6 +7213,10 @@ public:
 		m_count_stuff.get( brushes, patches, entities );
 	}
 	void onSelectedChanged( scene::Instance& instance, const Selectable& selectable ) override {
+		void Groups_selectionChanged( scene::Instance& instance, bool selected );
+		Groups_selectionChanged( instance, selectable.isSelected() );
+		void Physics_selectionChanged( scene::Instance& instance, bool selected );
+		Physics_selectionChanged( instance, selectable.isSelected() );
 		if ( selectable.isSelected() ) {
 			m_selection.push_back( &instance );
 			m_count_stuff.increment( instance.path().top() );
@@ -7731,10 +7881,18 @@ inline RadiantSelectionSystem& getSelectionSystem(){
 
 #include "map.h"
 
+// a func_instance: what its map holds is hit as the instance, one group; ponytail: only clicks and box selects,
+// select all / invert still reach the instance map's nodes
+inline bool Node_isInstanceEntity( scene::Node& node ){
+	const Entity* entity = Node_getEntity( node );
+	return entity != nullptr && entity->getEntityClass().instance;
+}
+
 class testselect_entity_visible : public scene::Graph::Walker
 {
 	Selector& m_selector;
 	SelectionTest& m_test;
+	mutable int m_inInstance = 0; // below a func_instance: its own selectable stays the one hit
 public:
 	testselect_entity_visible( Selector& selector, SelectionTest& test )
 		: m_selector( selector ), m_test( test ){
@@ -7746,9 +7904,11 @@ public:
 		}
 		Selectable* selectable = Instance_getSelectable( instance );
 		if ( selectable != 0
-		     && Node_isEntity( path.top() ) ) {
+		     && Node_isEntity( path.top() ) && m_inInstance == 0 ) {
 			m_selector.pushSelectable( *selectable );
 		}
+		if ( Node_isInstanceEntity( path.top() ) )
+			++m_inInstance;
 
 		SelectionTestable* selectionTestable = Instance_getSelectionTestable( instance );
 		if ( selectionTestable ) {
@@ -7758,9 +7918,11 @@ public:
 		return true;
 	}
 	void post( const scene::Path& path, scene::Instance& instance ) const override {
+		if ( Node_isInstanceEntity( path.top() ) )
+			--m_inInstance;
 		Selectable* selectable = Instance_getSelectable( instance );
 		if ( selectable != 0
-		     && Node_isEntity( path.top() ) ) {
+		     && Node_isEntity( path.top() ) && m_inInstance == 0 ) {
 			m_selector.popSelectable();
 		}
 	}
@@ -7770,15 +7932,18 @@ class testselect_primitive_visible : public scene::Graph::Walker
 {
 	Selector& m_selector;
 	SelectionTest& m_test;
+	mutable int m_inInstance = 0; // below a func_instance: its own selectable stays the one hit
 public:
 	testselect_primitive_visible( Selector& selector, SelectionTest& test )
 		: m_selector( selector ), m_test( test ){
 	}
 	bool pre( const scene::Path& path, scene::Instance& instance ) const override {
 		Selectable* selectable = Instance_getSelectable( instance );
-		if ( selectable != 0 ) {
+		if ( selectable != 0 && m_inInstance == 0 ) {
 			m_selector.pushSelectable( *selectable );
 		}
+		if ( Node_isInstanceEntity( path.top() ) )
+			++m_inInstance;
 
 		SelectionTestable* selectionTestable = Instance_getSelectionTestable( instance );
 		if ( selectionTestable ) {
@@ -7788,8 +7953,10 @@ public:
 		return true;
 	}
 	void post( const scene::Path& path, scene::Instance& instance ) const override {
+		if ( Node_isInstanceEntity( path.top() ) )
+			--m_inInstance;
 		Selectable* selectable = Instance_getSelectable( instance );
-		if ( selectable != 0 ) {
+		if ( selectable != 0 && m_inInstance == 0 ) {
 			m_selector.popSelectable();
 		}
 	}
@@ -7815,33 +7982,16 @@ public:
 };
 
 
-class testselect_component_visible_selected : public scene::Graph::Walker
-{
-	Selector& m_selector;
-	SelectionTest& m_test;
-	SelectionSystem::EComponentMode m_mode;
-public:
-	testselect_component_visible_selected( Selector& selector, SelectionTest& test, SelectionSystem::EComponentMode mode )
-		: m_selector( selector ), m_test( test ), m_mode( mode ){
-	}
-	bool pre( const scene::Path& path, scene::Instance& instance ) const override {
-		if ( Instance_isSelected( instance ) ) {
-			ComponentSelectionTestable* componentSelectionTestable = Instance_getComponentSelectionTestable( instance );
-			if ( componentSelectionTestable ) {
-				componentSelectionTestable->testSelectComponents( m_selector, m_test, m_mode );
-			}
-		}
-
-		return true;
-	}
-};
-
 void Scene_TestSelect_Primitive( Selector& selector, SelectionTest& test, const VolumeTest& volume ){
 	Scene_forEachVisible( GlobalSceneGraph(), volume, testselect_primitive_visible( selector, test ) );
 }
 
+// the selected, not those whose bounds the test volume holds: an entity's handles (a door's swing ends, a ladder's
+// points) lie outside its bounds; each tests its own components against the volume, as the highlight does
 void Scene_TestSelect_Component_Selected( Selector& selector, SelectionTest& test, const VolumeTest& volume, SelectionSystem::EComponentMode componentMode ){
-	Scene_forEachVisible( GlobalSceneGraph(), volume, testselect_component_visible_selected( selector, test, componentMode ) );
+	Scene_forEachVisibleSelectedComponentSelectionTestable( [&]( ComponentSelectionTestable& testable ){
+		testable.testSelectComponents( selector, test, componentMode );
+	} );
 }
 
 void Scene_TestSelect_Component( Selector& selector, SelectionTest& test, const VolumeTest& volume, SelectionSystem::EComponentMode componentMode ){
@@ -7978,7 +8128,10 @@ public:
 					const Vector3 origin = editable != 0
 						? matrix4_multiplied_by_matrix4( instance.localToWorld(), editable->getLocalPivot() ).t().vec3()
 						: instance.localToWorld().t().vec3();
-					return aabb_for_minmax( eclass.mins + origin, eclass.maxs + origin );
+					AABB box = aabb_for_minmax( eclass.mins + origin, eclass.maxs + origin );
+					if ( !string_empty( entity->getKeyValue( "NPCType" ) ) ) // npc_maker: and the NPC drawn at it
+						aabb_extend_by_aabb_safe( box, instance.childBounds() );
+					return box;
 				}
 			}
 			return instance.worldAABB();
@@ -8375,6 +8528,7 @@ inline WindowVector window_constrained( WindowVector window, std::size_t x, std:
 
 typedef Callback<void(DeviceVector)> MouseEventCallback;
 
+bool CamWnd_q3Controls(); // camwindow.cpp
 Single<MouseEventCallback> g_mouseMovedCallback;
 Single<MouseEventCallback> g_mouseUpCallback;
 
@@ -8455,14 +8609,56 @@ public:
 };
 
 
+// Q3Radiant (DRAG.CPP, SELECT.CPP Select_Brush): Shift+click on a brush of a brush entity (func_detail, func_brush...)
+// selects the whole entity, unless one of its brushes was selected already: then only the clicked one is added
+class Q3GroupBrushes : public scene::Graph::Walker
+{
+public:
+	mutable std::vector<scene::Instance*> brushes;
+	bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+		if ( path.size() == 3 && path.top().get().visible() )
+			brushes.push_back( &instance );
+		return path.size() < 3;
+	}
+};
+static void Q3_selectWholeGroup(){
+	if ( GlobalSelectionSystem().countSelected() == 0 )
+		return;
+	scene::Instance& clicked = GlobalSelectionSystem().ultimateSelected(); // the one just selected
+	scene::Instance* group = clicked.parent();
+	if ( clicked.path().size() != 3 || group == nullptr )
+		return;
+	Entity* entity = Node_getEntity( group->path().top() );
+	if ( entity == nullptr || !entity->isContainer() || string_equal( entity->getClassName(), "worldspawn" ) )
+		return;
+	Q3GroupBrushes walker;
+	GlobalSceneGraph().traverse_subgraph( walker, group->path() );
+	if ( std::count_if( walker.brushes.begin(), walker.brushes.end(), []( scene::Instance* brush ){ return Instance_isSelected( *brush ); } ) != 1 )
+		return; // some were selected before: a single brush pick in the group
+	Instance_setSelected( *group, true );
+	for ( scene::Instance* brush : walker.brushes )
+		Instance_setSelected( *brush, true );
+}
+
 class Selector_
 {
+	static bool faceSelecting(){ // Ctrl, or Shift+Ctrl as in other Radiants
+		return g_modifiers == c_modifier_face || g_modifiers == c_modifier_toggle_face;
+	}
+	// Q3Radiant controls: Shift+Alt+click picks one brush, again cycling through those under the cursor;
+	// Ctrl+Alt+click adds single brushes, groups left unexpanded
+	static bool q3Cycle(){
+		return CamWnd_q3Controls() && g_modifiers == ( c_modifierShift | c_modifierAlt ) && getSelectionSystem().Mode() == SelectionSystem::ePrimitive;
+	}
+	static bool q3Single(){
+		return CamWnd_q3Controls() && g_modifiers == ( c_modifierControl | c_modifierAlt ) && getSelectionSystem().Mode() == SelectionSystem::ePrimitive;
+	}
 	bool m1selecting() const {
-		return !m_mouse2 && ( g_modifiers == c_modifier_toggle || g_modifiers == c_modifier_face
+		return !m_mouse2 && ( g_modifiers == c_modifier_toggle || faceSelecting() || q3Cycle() || q3Single()
 		|| ( g_modifiers == c_modifierAlt && getSelectionSystem().Mode() == SelectionSystem::eComponent ) ); // select primitives in component mode
 	}
 	bool m2selecting() const {
-		return m_mouse2 && ( g_modifiers == c_modifier_toggle || g_modifiers == c_modifier_face );
+		return m_mouse2 && ( g_modifiers == c_modifier_toggle || faceSelecting() );
 	}
 
 	RadiantSelectionSystem::EModifier modifier_for_mouseMoved() const {
@@ -8494,10 +8690,10 @@ class Selector_
 			const DeviceVector delta( position - m_start );
 			if ( m_mouseMovedWhilePressed ) {
 				if( delta.x() != 0 && delta.y() != 0 )
-					getSelectionSystem().SelectArea( *m_view, SelectionBoxForArea( m_start, delta ), g_modifiers == c_modifier_face );
+					getSelectionSystem().SelectArea( *m_view, SelectionBoxForArea( m_start, delta ), faceSelecting() );
 			}
 			else{
-				getSelectionSystem().SelectPoint( *m_view, position, m_epsilon, modifier, g_modifiers == c_modifier_face );
+				getSelectionSystem().SelectPoint( *m_view, position, m_epsilon, modifier, faceSelecting() );
 			}
 		}
 
@@ -8532,8 +8728,15 @@ public:
 	void mouseDown( DeviceVector position ){
 		m_start = m_current = device_constrained( position );
 		m_paintMode = RadiantSelectionSystem::eSelect;
-		if( m1selecting() ){
-			m_paintMode = getSelectionSystem().SelectPoint_InitPaint( *m_view, position, m_epsilon, g_modifiers == c_modifier_face );
+		if( m1selecting() && q3Cycle() ){
+			getSelectionSystem().SelectPoint( *m_view, m_start, m_epsilon, RadiantSelectionSystem::eCycle, false );
+			m_paintMode = RadiantSelectionSystem::eManipulator; // no painting while dragging on
+		}
+		else if( m1selecting() ){
+			m_paintMode = getSelectionSystem().SelectPoint_InitPaint( *m_view, position, m_epsilon, faceSelecting() );
+			if ( CamWnd_q3Controls() && g_modifiers == c_modifier_toggle && m_paintMode == RadiantSelectionSystem::eSelect
+			  && getSelectionSystem().Mode() == SelectionSystem::ePrimitive )
+				Q3_selectWholeGroup();
 		}
 	}
 
@@ -8543,7 +8746,7 @@ public:
 			draw_area();
 		}
 		else if( m1selecting() ){
-			getSelectionSystem().SelectPoint( *m_view, m_current, m_epsilon, m_paintMode, g_modifiers == c_modifier_face );
+			getSelectionSystem().SelectPoint( *m_view, m_current, m_epsilon, m_paintMode, faceSelecting() );
 		}
 	}
 	typedef MemberCaller<Selector_, void(DeviceVector), &Selector_::mouseMoved> MouseMovedCaller;
@@ -8679,7 +8882,10 @@ public:
 			if( clipper2d && getSelectionSystem().ManipulatorMode() != SelectionSystem::eClip )
 				ClipperModeQuick();
 
-			if ( button == c_button_select && m_manipulator.mouseDown( devicePosition ) ) {
+			// Q3Radiant controls: Ctrl+Alt+click picks single brushes, not the edge drag that combination has otherwise
+			const bool q3Single = CamWnd_q3Controls() && modifiers == ( c_modifierControl | c_modifierAlt )
+			                      && getSelectionSystem().Mode() == SelectionSystem::ePrimitive;
+			if ( button == c_button_select && !q3Single && m_manipulator.mouseDown( devicePosition ) ) {
 				g_mouseMovedCallback.insert( MouseEventCallback( Manipulator_::MouseMovedCaller( m_manipulator ) ) );
 				g_mouseUpCallback.insert( MouseEventCallback( Manipulator_::MouseUpCaller( m_manipulator ) ) );
 			}
@@ -8725,7 +8931,8 @@ public:
 		 && !m_manipulator.m_moving_transformOrigin
 		 && !( getSelectionSystem().Mode() == SelectionSystem::eComponent && getSelectionSystem().ManipulatorMode() == SelectionSystem::eDrag )
 		 && getSelectionSystem().ManipulatorMode() != SelectionSystem::eClip
-		 && getSelectionSystem().ManipulatorMode() != SelectionSystem::eBuild ){
+		 && getSelectionSystem().ManipulatorMode() != SelectionSystem::eBuild
+		 && !( CamWnd_q3Controls() && m_manipulator.m_view->fill() ) ){ // Q3Radiant controls: the 3D view selects with Shift only
 			m_selector.testSelect_simpleM1( device( position ) );
 		}
 		if( getSelectionSystem().ManipulatorMode() == SelectionSystem::eClip

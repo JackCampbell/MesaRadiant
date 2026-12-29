@@ -42,6 +42,7 @@ public:
 	int m_parentIndex = LAYERIDXPARENT; // parent index during map loading // -1 parent = root
 	int m_ownIndex = LAYERIDXPARENT; // own index for map writing and operator== set via update_ownIndices()
 	bool m_isDefault = false;
+	int m_mapId = 0; // id the map file gives the layer (VMF visgroupid), 0 = none yet
 	Layer( const char *name, Layer *parent, bool isDefault = false ) : m_name( name ), m_parent( parent ), m_isDefault( isDefault ){
 	}
 	Layer( Layer&& ) noexcept = default; // no copy
@@ -71,6 +72,7 @@ class Layers : public Layer
 public:
 	STRING_CONSTANT( Name, "Layers" );
 	Layer *m_currentLayer;
+	std::string m_mapFormatData; // map file data the editor doesn't use, kept with the map to write back (VMF cordons)
 	Layers() : Layer( "", nullptr ){
 		m_children.emplace_back( "Default Layer", this, true ); // add default layer
 		m_currentLayer = &m_children.front();

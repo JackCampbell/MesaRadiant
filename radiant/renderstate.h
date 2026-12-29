@@ -21,5 +21,12 @@
 
 #pragma once
 
+#include "math/vector.h"
+
 void ShaderCache_setBumpEnabled( bool enabled );
 void ShaderCache_extensionsInitialised();
+// tools/toolsskybox shaders rebuilt: after the sky they draw changed
+void ShaderCache_refreshSky();
+// Source's fog over the next renders (the 3D view's env_fog_controller preview): linear from start to end, no denser than
+// maxDensity, full past farZ (0: no far plane); enabled false turns it off
+void ShaderCache_setFog( bool enabled, const Vector3& colour = Vector3( 0, 0, 0 ), float start = 0, float end = 0, float maxDensity = 1, float farZ = 0 );

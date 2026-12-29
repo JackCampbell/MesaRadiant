@@ -467,6 +467,10 @@ void QE_Build_InitTools(){
 	{
 		QE_Build_SetVariable( name.c_str(), tool.evaluate().c_str() );
 	}
+	// the compilers are the ones set in Preferences > Paths, whatever a saved build menu defines them as
+	const std::string game = QE_Build_GetVariable( "GamePath" );
+	for ( const auto& [ tool, path ] : { std::pair{ "BspExecutable", "VbspPath" }, { "VisExecutable", "VvisPath" }, { "RadExecutable", "VradPath" } } )
+		QE_Build_SetVariable( tool, ( '"' + std::string( QE_Build_GetVariable( path ) ) + "\" -game \"" + game + '"' ).c_str() );
 }
 
 std::vector<CopiedString> QE_Build_ConstructCommands( size_t buildIdx ){
@@ -937,89 +941,26 @@ protected:
 
 #include "gtkutil/guisettings.h"
 #include <QTableWidget>
-#include <QStyledItemDelegate>
-#include <QLineEdit>
 #include <QApplication>
 #include <QClipboard>
 #include <QToolTip>
-#include "stream/memstream.h"
+#include <QPlainTextEdit>
+#include <QFontDatabase>
 #include "gtkutil/image.h"
 
-class CustomDelegate0 : public QStyledItemDelegate
-{
-public:
-	void setModelData( QWidget *editor, QAbstractItemModel *model, const QModelIndex &index ) const override {
-		if ( QLineEdit *lineEdit = qobject_cast<QLineEdit*>( editor  ) ) {
-			const auto text = lineEdit->text().toLatin1();
-			if( text != LAST_ITER_STRING && !g_build_tools.contains( text.constData() ) ){ // somethig new
-				const auto oldtext = index.data().toString().toLatin1();
-				if( oldtext == LAST_ITER_STRING ){   // new tool
-					g_build_tools[ text.constData() ]; // insert
-					g_tools_changed = true;
-					model->setData( index, lineEdit->text(), Qt::ItemDataRole::DisplayRole );
-					// add new last row
-					model->insertRow( model->rowCount() );
-					model->setData( model->index( model->rowCount() - 1, 0 ), LAST_ITER_STRING, Qt::ItemDataRole::DisplayRole );
-				}
-				else{ // new name
-					auto tool = g_build_tools.extract( oldtext.constData() );
-					tool.key() = text.constData();
-					g_build_tools.insert( std::move( tool ) );
-					g_tools_changed = true;
-					model->setData( index, lineEdit->text(), Qt::ItemDataRole::DisplayRole );
-				}
-			}
-		}
+// the selected build's commands with their variables filled in
+void BuildPreview_update( QPlainTextEdit* preview ){
+	QString text;
+	if ( g_current_build != 0 ) {
+		QE_Build_InitVariables();
+		QE_Build_InitTools();
+		for ( const auto& command : *g_current_build )
+			if ( const StringBuffer output = command.evaluate(); !output.empty() )
+				text += QString( output.c_str() ) + '\n';
+		QE_Build_ClearVariables();
 	}
-};
-
-// Custom delegate to handle different display and edit text
-class CustomDelegate1 : public QStyledItemDelegate
-{
-public:
-	QWidget* createEditor( QWidget *parent, const QStyleOptionViewItem& option, const QModelIndex& index ) const override {
-		return index.siblingAtColumn( 0 ).data().toString() == LAST_ITER_STRING
-		       ? nullptr // disable editing of special field
-		       : QStyledItemDelegate::createEditor( parent, option, index );
-	}
-	// Set the editor's data (xml from Qt::UserRole)
-	void setEditorData( QWidget *editor, const QModelIndex &index ) const override {
-		if ( QLineEdit *lineEdit = qobject_cast<QLineEdit*>( editor ) ) {
-			lineEdit->setText( index.data( Qt::ItemDataRole::UserRole ).toString() );
-		}
-	}
-	// Save the edited data back to Qt::UserRole and update Qt::DisplayRole
-	void setModelData( QWidget *editor, QAbstractItemModel *model, const QModelIndex &index ) const override {
-		if ( QLineEdit *lineEdit = qobject_cast<QLineEdit*>( editor ) ) {
-			model->setData( index, lineEdit->text(), Qt::ItemDataRole::UserRole );
-			// Optionally update display text based on edit text
-			const auto text = ( "<var name=\"DUMMY\">" + lineEdit->text() + "</var>" ).toLatin1();
-			BufferInputStream projectLine( text, text.length() );
-			XMLStreamParser parser( projectLine );
-			Project project;
-			Tools tools;
-			ProjectXMLConstructor constructor( project, tools );
-			XMLParser importer( constructor );
-
-			parser.exportXML( importer );
-
-			QE_Build_InitVariables();
-			const auto thisname = index.siblingAtColumn( 0 ).data().toString().toLatin1();
-			for ( const auto& [ name, tool ] : g_build_tools )
-			{
-				if( string_equal( name.c_str(), thisname.constData() ) ) // preceding tools are usable inside current one
-					break;
-				QE_Build_SetVariable( name.c_str(), tool.evaluate().c_str() );
-			}
-
-			Tool& newtool = tools.begin()->second;
-			model->setData( index, QString( newtool.evaluate().c_str() ), Qt::ItemDataRole::DisplayRole );
-			g_build_tools[ thisname.constData() ] = std::move( newtool );
-			g_tools_changed = true;
-			QE_Build_ClearVariables();
-		}
-	}
-};
+	preview->setPlainText( text );
+}
 
 EMessageBoxReturn BuildMenuDialog_construct( ProjectList& projectList ){
 	static auto [dialog, rootLayout] = [](){
@@ -1070,14 +1011,25 @@ EMessageBoxReturn BuildMenuDialog_construct( ProjectList& projectList ){
 			{
 				auto *tree = new QTreeWidget_commands;
 				tree->setVerticalScrollBarPolicy( Qt::ScrollBarPolicy::ScrollBarAlwaysOff );
-				( new QHBoxLayout( frame ) )->addWidget( tree );
+				auto *vbox = new QVBoxLayout( frame );
+				vbox->addWidget( tree );
+				vbox->addWidget( new QLabel( "Preview:" ) );
+				auto *preview = new QPlainTextEdit;
+				preview->setReadOnly( true );
+				preview->setFont( QFontDatabase::systemFont( QFontDatabase::FixedFont ) );
+				preview->setMaximumHeight( 110 );
+				vbox->addWidget( preview );
 
-				QObject::connect( tree, &QTreeWidget::itemChanged, []( QTreeWidgetItem *item, int column ){
+				QObject::connect( tree, &QTreeWidget::itemChanged, [preview]( QTreeWidgetItem *item, int column ){
 					commands_cell_edited( item );
+					BuildPreview_update( preview );
 				} );
-				QObject::connect( buildView, &QTreeWidget::currentItemChanged, [tree]( QTreeWidgetItem *current, QTreeWidgetItem *previous ){
+				QObject::connect( buildView, &QTreeWidget::currentItemChanged, [tree, preview]( QTreeWidgetItem *current, QTreeWidgetItem *previous ){
 					project_selection_changed( current, tree );
+					BuildPreview_update( preview );
 				} );
+				// drag reordering edits the build after the rows move
+				QObject::connect( tree->model(), &QAbstractItemModel::rowsInserted, preview, [preview](){ BuildPreview_update( preview ); }, Qt::QueuedConnection );
 			}
 		}
 		{
@@ -1123,36 +1075,6 @@ EMessageBoxReturn BuildMenuDialog_construct( ProjectList& projectList ){
 					table->setItem( table->rowCount() - 1, 0, new QTableWidgetItem( icon, '[' + QString( name.c_str() ) + ']' ) );
 					table->setItem( table->rowCount() - 1, 1, new QTableWidgetItem( var.c_str() ) );
 				}
-			}
-			QE_Build_InitTools();
-			{ // mutable 'Tool' variables
-				vbox->addWidget( new QLabel( "Editables:" ) );
-				auto *table = new QTableWidget( 0, 2 );
-				vbox->addWidget( table );
-				table->horizontalHeader()->hide();
-				// table->setHorizontalHeaderLabels( { "Name", "Variable" } );
-				table->setSelectionMode( QAbstractItemView::SelectionMode::SingleSelection );
-				table->horizontalHeader()->setStretchLastSection( true );
-				table->setWordWrap( true );
-				table->verticalHeader()->setSectionResizeMode( QHeaderView::ResizeMode::ResizeToContents );
-				table->setItemDelegateForColumn( 0, new CustomDelegate0 );
-				table->setItemDelegateForColumn( 1, new CustomDelegate1 );
-
-				for ( auto& [ name, tool ] : g_build_tools ){
-					table->insertRow( table->rowCount() );
-					table->setItem( table->rowCount() - 1, 0, new QTableWidgetItem( name.c_str() ) );
-
-					auto *item = new QTableWidgetItem( g_build_variables[ name ].c_str() );
-					table->setItem( table->rowCount() - 1, 1, item );
-					StringOutputStream stream( 256 ); // store xml representation
-					{
-						XMLStreamWriter writer( stream ); // destructor dumps to stream
-						tool.exportXML( writer );
-					}
-					item->setData( Qt::ItemDataRole::UserRole, (const char *)strchr( stream, '>' ) + 1 ); // skip xml header
-				}
-				table->insertRow( table->rowCount() );
-				table->setItem( table->rowCount() - 1, 0, new QTableWidgetItem( LAST_ITER_STRING ) );
 			}
 			QE_Build_ClearVariables();
 		}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<path d="M14 36 H114" stroke="#C0C0C0" stroke-width="8" stroke-linecap="round"/>
+<path d="M30 58 H98" stroke="#C0C0C0" stroke-width="8" stroke-linecap="round" opacity="0.8"/>
+<path d="M14 80 H86" stroke="#C0C0C0" stroke-width="8" stroke-linecap="round" opacity="0.6"/>
+<path d="M44 102 H114" stroke="#C0C0C0" stroke-width="8" stroke-linecap="round" opacity="0.4"/>
+</svg>

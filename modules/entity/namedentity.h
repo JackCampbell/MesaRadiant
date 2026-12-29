@@ -65,6 +65,9 @@ public:
 	const char* classname() const {
 		return m_entity.getClassName();
 	}
+	const char* targetname() const {
+		return m_entity.getKeyValue( "targetname" );
+	}
 	const Colour3& color() const {
 		return m_entity.getEntityClass().color;
 	}
@@ -103,7 +106,19 @@ class RenderableNamedEntity
 	NamedEntity& m_named;
 	const Vector3& m_position;
 	mutable RenderTextLabel m_label;
+	mutable RenderTextLabel m_targetLabel; // the targetname, under m_label: View > Show > Show TargetName
+	mutable CopiedString m_target;
 	const char* const m_exclude;
+	bool targetLabel() const { // texture of the current targetname, if any
+		const char* name = m_named.targetname();
+		if ( !string_equal( name, m_target.c_str() ) ) {
+			m_target = name;
+			m_targetLabel.texFree();
+			if ( !string_empty( name ) )
+				m_targetLabel.texAlloc( name, m_named.color() );
+		}
+		return m_targetLabel.tex > 0;
+	}
 public:
 	typedef Static<Shader*, RenderableNamedEntity> StaticShader;
 	static Shader* getShader() {
@@ -120,6 +135,10 @@ public:
 public:
 	void render( Renderer& renderer, const VolumeTest& volume, const Matrix4& localToWorld, bool selected, bool childSelected = false ) const {
 		m_label.subTex = selected? eNameSelected : childSelected? eNameChildSelected : eNameNormal;
+		const bool nameShown = g_showNames || selected || childSelected;
+		const bool targetShown = g_showTargetLabels && !g_showTargetNames && !volume.fill() && m_label.tex > 0 && targetLabel(); // m_label.tex: not an excluded one
+		if ( !nameShown && !targetShown )
+			return;
 
 		if( volume.fill() ){
 			const Matrix4& viewproj = volume.GetViewMatrix();
@@ -152,7 +171,15 @@ public:
 		renderer.SetState( getShader(), Renderer::eWireframeOnly );
 		renderer.SetState( getShader(), Renderer::eFullMaterials );
 
-		renderer.addRenderable( m_label, g_matrix4_identity );
+		if ( nameShown )
+			renderer.addRenderable( m_label, g_matrix4_identity );
+		if ( targetShown ) {
+			m_targetLabel.subTex = m_label.subTex;
+			m_targetLabel.screenPos = m_label.screenPos;
+			if ( nameShown )
+				m_targetLabel.screenPos.y() -= m_targetLabel.labelHeight() + 1;
+			renderer.addRenderable( m_targetLabel, g_matrix4_identity );
+		}
 
 		renderer.PopState();
 	}

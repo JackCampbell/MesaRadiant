@@ -45,6 +45,7 @@
 #include "commandlib.h"
 #include "stream/stringstream.h"
 #include "os/path.h"
+#include "os/file.h"
 #include "scenelib.h"
 
 #include "error.h"
@@ -67,12 +68,17 @@ QEGlobals_t g_qeglobals;
 static steampp::Steam g_steam{};
 
 
-#if defined( POSIX )
-#include <sys/stat.h> // chmod
-#endif
+#include <QProcess>
+#include "groupdialog.h"
+#include <QFile>
+#include <functional>
+#include <memory>
 
+
+std::vector<GameInfoSearchPath> g_gameInfoSearchPaths;
 
 void QE_InitVFS(){
+	g_gameInfoSearchPaths.clear();
 	// VFS initialization -----------------------
 	// we will call GlobalFileSystem().initDirectory, giving the directories to look in (for files in pk3's and for standalone files)
 	// we need to call in order, the mod ones first, then the base ones .. they will be searched in this order
@@ -117,6 +123,18 @@ void QE_InitVFS(){
 			// dig down into it
 			const auto& GameInfo = kv1["GameInfo"];
 			if ( GameInfo ) {
+				// InstancePath: the root func_instance files are also looked up in, relative to the game folder's parent
+				if ( const auto& instancePath = GameInfo["InstancePath"]; instancePath && !instancePath.getValue().empty() )
+					g_pGameDescription->m_gameDescription["gameinfo_instancepath"] = std::format( "{}{}", globalRoot, instancePath.getValue() ).c_str();
+				// GameData: the FGD, used when the gamepack has a file of that name (mods give a folder: kept as is)
+				if ( const auto& gameData = GameInfo["GameData"]; gameData && string_equal_suffix_nocase( std::string( gameData.getValue() ).c_str(), ".fgd" ) ) {
+					const std::string fgd( path_get_filename_start( std::string( gameData.getValue() ).c_str() ) );
+					for ( const char* game : { gamename, basegame } )
+						if ( file_exists( StringStream( g_pGameDescription->mGameToolsPath, game, '/', fgd.c_str() ) ) ) {
+							g_pGameDescription->m_gameDescription["entitiesfilename"] = fgd.c_str();
+							break;
+						}
+				}
 				const auto& FileSystem = GameInfo["FileSystem"];
 				if ( FileSystem ) {
 					const auto& SearchPaths = FileSystem["SearchPaths"];
@@ -156,18 +174,28 @@ void QE_InitVFS(){
 									Directory_forEach(tempPath.c_str(), [&resolvedPaths, &tempPath](const char* path){
 										std::string resolvedPath = std::format("{}{}", tempPath, path);
 										if ( std::filesystem::is_directory( resolvedPath ) ) {
-											resolvedPaths.push_back(resolvedPath.c_str());
+											resolvedPaths.push_back(resolvedPath + '/');
 										}
 									});
+									if ( std::filesystem::is_directory( tempPath ) )
+										resolvedPaths.push_back(tempPath); // Source mounts the .vpk files lying in it too
 								} else {
 									if ( string_equal_suffix_nocase( tempPath.c_str(), "." ) ) {
 										tempPath.pop_back();
 									}
+									if ( !tempPath.empty() && tempPath.back() != '/' )
+										tempPath += '/';
 									resolvedPaths.push_back(tempPath);
 								}
 								return resolvedPaths;
 							};
 							auto resolvedPaths = resolvePaths( SearchPath.getValue() );
+							GameInfoSearchPath& record = g_gameInfoSearchPaths.emplace_back( GameInfoSearchPath{
+								std::string( SearchPath.getKey() ), std::string( SearchPath.getValue() ), resolvedPaths, false } );
+							if ( string_equal_suffix_nocase( record.value.c_str(), ".vpk" ) ) { // not mounted itself: VFS mounts a mounted folder's VPKs
+								record.resolved.clear();
+								continue;
+							}
 							// tokenize key
 							StringTokeniser tokeniser( SearchPath.getKey().data(), "+" );
 							const char* token = tokeniser.getToken();
@@ -176,6 +204,7 @@ void QE_InitVFS(){
 									for ( auto& resolvedPath : resolvedPaths ) {
 										paths_push( resolvedPath.c_str() );
 									}
+									record.mounted = true;
 									break;
 								}
 								token = tokeniser.getToken();
@@ -293,8 +322,15 @@ void QE_Build_InitVariables(){
 	QE_Build_SetVariable( "ExtraResourcePaths", stream );
 	QE_Build_SetVariable( "MonitorAddress", ( g_WatchBSP_Enabled ) ? RADIANT_MONITOR_ADDRESS : "" );
 	QE_Build_SetVariable( "GameName", gamename_get() );
-	QE_Build_SetVariable( "GamePath", stream( EnginePath_get(), "/", gamename_get(), "/" ) );
-	QE_Build_SetVariable( "MapsPath", stream( EnginePath_get(), "/", gamename_get(), "/maps/" ) );
+	QE_Build_SetVariable( "GamePath", stream( EnginePath_get(), gamename_get(), "/" ) );
+	QE_Build_SetVariable( "MapsPath", stream( EnginePath_get(), gamename_get(), "/maps/" ) );
+	{ // Preferences > Paths
+		extern CopiedString g_vbspPath, g_vvisPath, g_vradPath; // brushmodule.cpp
+		std::string CompileToolPath_get( const CopiedString& path, const char* name );
+		QE_Build_SetVariable( "VbspPath", CompileToolPath_get( g_vbspPath, "vbsp" ).c_str() );
+		QE_Build_SetVariable( "VvisPath", CompileToolPath_get( g_vvisPath, "vvis" ).c_str() );
+		QE_Build_SetVariable( "VradPath", CompileToolPath_get( g_vradPath, "vrad" ).c_str() );
+	}
 
 #if defined( POSIX )
 	QE_Build_SetVariable( "CopyCommand", "cp" );
@@ -319,58 +355,67 @@ void QE_Build_InitVariables(){
 	QE_Build_SetVariable( "MapName", stream( PathFilename( mapname ) ) );
 }
 
-class BatchCommandListener
-{
-	TextOutputStream& m_file;
-	std::size_t m_commandCount{};
-	const char* m_outputRedirect;
-public:
-	BatchCommandListener( TextOutputStream& file, const char* outputRedirect ) : m_file( file ), m_outputRedirect( outputRedirect ){
-	}
-
-	void execute( const char* command ){
-		m_file << command;
-		if( m_outputRedirect ){
-			m_file << ( m_commandCount == 0? " > " : " >> " );
-			m_file << Quoted( m_outputRedirect );
-		}
-		m_file << '\n';
-		++m_commandCount;
-	}
-};
-
+// the build's commands, one after another through the shell with no script file written; their output goes to the
+// Console (and to junk.txt with "Dump non Monitored Builds Log"); a failing command stops the build
 void RunBatch( const std::vector<CopiedString>& commands ){
-	const auto junkpath = StringStream( SettingsPath_get(), "junk.txt" );
-
-#if defined( POSIX )
-	const auto batpath = StringStream( SettingsPath_get(), "qe3bsp.sh" );
-#elif defined( WIN32 )
-	const auto batpath = StringStream( SettingsPath_get(), "qe3bsp.bat" );
+	static QProcess* running = nullptr;
+	if ( running != nullptr ) {
+		globalWarningStream() << "a build is still running\n";
+		return;
+	}
+	const std::string junkpath = StringStream( SettingsPath_get(), "junk.txt" ).c_str();
+	if ( g_WatchBSP0_DumpLog ) {
+		QFile( junkpath.c_str() ).remove();
+		globalOutputStream() << "The build output will be saved in " << SingleQuoted( junkpath.c_str() ) << '\n';
+	}
+	auto queue = std::make_shared<std::vector<std::string>>();
+	for ( const auto& command : commands )
+		queue->push_back( command.c_str() );
+	auto next = std::make_shared<std::function<void( std::size_t )>>();
+	if ( queue->empty() )
+		return;
+	*next = [queue, next, junkpath]( std::size_t i ){
+		globalOutputStream() << "=== running build command ===\n" << ( *queue )[i].c_str() << '\n';
+		running = new QProcess;
+		running->setProcessChannelMode( QProcess::ProcessChannelMode::MergedChannels );
+		QObject::connect( running, &QProcess::readyReadStandardOutput, [junkpath](){
+			const QByteArray output = running->readAllStandardOutput();
+			globalOutputStream() << output.constData();
+			if ( g_WatchBSP0_DumpLog ) {
+				QFile junk( junkpath.c_str() );
+				if ( junk.open( QIODevice::Append ) )
+					junk.write( output );
+			}
+		} );
+		QObject::connect( running, &QProcess::finished, [next, i, count = queue->size()]( int exitCode, QProcess::ExitStatus status ){
+			running->deleteLater();
+			running = nullptr;
+			if ( status != QProcess::ExitStatus::NormalExit || exitCode != 0 ) {
+				globalErrorStream() << "=== build stopped: the command exited with status " << exitCode << " ===\n";
+				*next = nullptr; // breaks the next <-> lambda cycle
+			}
+			else if ( i + 1 == count ) {
+				globalOutputStream() << "=== build finished ===\n";
+				*next = nullptr;
+			}
+			else
+				( *next )( i + 1 );
+		} );
+		QObject::connect( running, &QProcess::errorOccurred, [next]( QProcess::ProcessError error ){
+			if ( error != QProcess::ProcessError::FailedToStart )
+				return;
+			globalErrorStream() << "=== build stopped: the shell failed to start ===\n";
+			running->deleteLater();
+			running = nullptr;
+			*next = nullptr;
+		} );
+#if defined( WIN32 )
+		running->start( "cmd.exe", { "/C", QString::fromStdString( ( *queue )[i] ) } );
 #else
-#error "unsupported platform"
+		running->start( "/bin/sh", { "-c", QString::fromStdString( ( *queue )[i] ) } );
 #endif
-	bool written = false;
-	{
-		TextFileOutputStream batchFile( batpath );
-		if ( !batchFile.failed() ) {
-#if defined ( POSIX )
-			batchFile << "#!/bin/sh \n\n";
-#endif
-			BatchCommandListener listener( batchFile, g_WatchBSP0_DumpLog? junkpath.c_str() : nullptr );
-			for( const auto& command : commands )
-				listener.execute( command.c_str() );
-			written = true;
-		}
-	}
-	if ( written ) {
-#if defined ( POSIX )
-		chmod( batpath, 0744 );
-#endif
-		globalOutputStream() << "Writing the compile script to " << SingleQuoted( batpath ) << '\n';
-		if( g_WatchBSP0_DumpLog )
-			globalOutputStream() << "The build output will be saved in " << SingleQuoted( junkpath ) << '\n';
-		Q_Exec( batpath, nullptr, nullptr, true, false );
-	}
+	};
+	( *next )( 0 );
 }
 
 
@@ -392,6 +437,11 @@ void RunBSP( size_t buildIdx ){
 	}
 
 	Pointfile_Delete();
+
+	// the build's progress shows in the Console: bring it up first
+	extern QWidget* g_page_console;
+	if ( g_page_console != nullptr )
+		GroupDialog_raisePage( g_page_console );
 
 	std::vector<CopiedString> commands = QE_Build_ConstructCommands( buildIdx );
 	const auto bspname = StringStream<64>( PathFilename( Map_Name( g_map ) ) ); // grab the file name for engine running

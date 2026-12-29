@@ -1263,6 +1263,9 @@ public:
 	GLuint tex = 0;
 	unsigned int subTex = 0;
 	Vector2 screenPos;
+	unsigned int labelHeight() const {
+		return tex > 0 ? height : 0;
+	}
 	~RenderTextLabel(){
 		texFree();
 	}

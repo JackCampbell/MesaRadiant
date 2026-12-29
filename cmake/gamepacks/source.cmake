@@ -205,6 +205,47 @@ radiant_add_gamepack(hl2
 	MODELSCALE_KEY "uniformscale"
 )
 
+# Black Mesa (MesaRadiant)
+radiant_add_gamepack(bms
+	SUPPORT_LIGHTMAP_SCALE
+	SUPPORT_OUTPUTS
+	WRITE_DEFAULT_KEYVALUES
+	READ_GAMEINFO_TXT
+	GAME_TYPE "source"
+	TITLE "Black Mesa"
+	GAMEDIR "bms"
+	PATH_WIN32 "C:/Program Files (x86)/Steam/steamapps/common/Black Mesa/"
+	PATH_LINUX "~/.steam/steam/steamapps/common/Black Mesa/"
+	PATH_MACOS "~/Library/Application Support/Steam/steamapps/common/Black Mesa/"
+	EXECUTABLE_WIN32 "bms.exe"
+	EXECUTABLE_LINUX "bms.sh"
+	EXECUTABLE_MACOS "bms_osx"
+	ENTITIES_FILENAME "bms.fgd"
+	SHADER_TYPE "source"
+	SHADER_PATH "materials"
+	TEXTURE_PATH "materials"
+	ENTITY_CLASS "quake3"
+	ENTITY_CLASS_TYPES "fgd"
+	ENTITIES "source"
+	DEFAULT_SCALE "0.25"
+	DEFAULT_LIGHTMAP_SCALE "16"
+	MAP_EXTENSION ".vmf"
+	MAP_BACKUP_EXTENSION ".vmx"
+	BUILD_MENU_FILENAME "default_build_menu_bms.xml"
+	ARCHIVE_TYPES "vpk" "gma" "gcf"
+	TEXTURE_TYPES "vtf" "tth"
+	MODEL_TYPES "mdl"
+	SOUND_TYPES "wav" "mp3"
+	MAP_TYPES "mapvmf"
+	BRUSH_TYPES "source"
+	PATCH_TYPES "quake3"
+	SHADER_CAULK "materials/tools/toolsnodraw"
+	SHADER_NODRAW "materials/tools/toolsnodraw"
+	SHADER_TRIGGER "materials/tools/toolstrigger"
+	MODELSCALE_VEC_KEY "modelscale_vec"
+	MODELSCALE_KEY "modelscale"
+)
+
 # Half-Life 2: Episode One
 radiant_add_gamepack(hl2ep1
 	SUPPORT_LIGHTMAP_SCALE

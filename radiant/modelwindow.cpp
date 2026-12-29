@@ -54,8 +54,13 @@
 #include <QTreeView>
 #include <QHeaderView>
 #include <QStandardItemModel>
+#include <functional>
 #include <QScrollBar>
 #include <QOpenGLWidget>
+#include <QComboBox>
+#include <QToolButton>
+#include <QTimer>
+#include <QElapsedTimer>
 
 #include "mainframe.h"
 #include "camwindow.h"
@@ -350,6 +355,9 @@ public:
 
 #include "../modules/entity/model.h"
 
+// anonymous namespace: modules/model/model.h defines a different ModelNode with the same
+// inline method names; exported weak symbols would otherwise be coalesced across images
+namespace {
 class ModelNode final :
 	public scene::Node::Symbiot,
 	public scene::Instantiable,
@@ -438,6 +446,7 @@ public:
 		m_model.modelChanged( modelname );
 	}
 };
+} // namespace
 
 
 ModelGraph* g_modelGraph = nullptr;
@@ -565,6 +574,48 @@ public:
 		m_currentModelId = constructCellPos().testSelect( x, z - m_originZ );
 		if( m_currentModelId >= static_cast<int>( m_modelInstances.size() ) )
 			m_currentModelId = -1;
+		animationSelectionChanged();
+	}
+
+	// sequence preview of the selected model: the combo picks the sequence, the button plays it
+	QComboBox* m_sequenceCombo = nullptr;
+	QToolButton* m_playButton = nullptr;
+	QTimer m_playTimer;
+	QElapsedTimer m_playClock;
+	int m_previewId = -1; // instance index holding a preview pose
+	ModelAnimated* animatedInstance( int id ) const {
+		return id >= 0 && id < static_cast<int>( m_modelInstances.size() )
+		       ? InstanceTypeCast<ModelAnimated>::cast( *m_modelInstances[id] )
+		       : nullptr;
+	}
+	void showPose( float time ){
+		ModelAnimated* animated = animatedInstance( m_currentModelId );
+		if ( animated == nullptr || m_sequenceCombo->currentIndex() < 0 )
+			return;
+		animated->setPreviewPose( m_sequenceCombo->currentIndex(), time );
+		m_previewId = m_currentModelId;
+		queueDraw();
+	}
+	void animationSelectionChanged(){
+		if ( m_sequenceCombo == nullptr )
+			return;
+		if ( m_previewId != m_currentModelId ) {
+			if ( ModelAnimated* previous = animatedInstance( m_previewId ) )
+				previous->setPreviewPose( -1, 0 );
+			m_previewId = -1;
+		}
+		const QSignalBlocker blocker( m_sequenceCombo );
+		m_sequenceCombo->clear();
+		if ( ModelAnimated* animated = animatedInstance( m_currentModelId ) )
+			for ( const auto& name : animated->sequences() )
+				m_sequenceCombo->addItem( QString::fromStdString( name ) );
+		const bool any = m_sequenceCombo->count() > 0;
+		m_sequenceCombo->setEnabled( any );
+		m_playButton->setEnabled( any );
+		if ( !any )
+			m_playButton->setChecked( false );
+		m_playClock.restart();
+		queueDraw();
 	}
 private:
 	int totalHeight() const {
@@ -650,6 +701,8 @@ public:
 	}
 	void erase( scene::Instance* instance ) override { // just invalidate everything (also happens on resource flush and refresh) //FIXME: redraw on resource refresh
 		m_modelInstances.clear();
+		m_previewId = m_currentModelId = -1;
+		animationSelectionChanged();
 		m_currentFolder = nullptr;
 		m_originZ = 0;
 		m_originInvalid = true;
@@ -985,6 +1038,10 @@ protected:
 	}
 	void paintGL() override
 	{
+		// moved to a screen with another pixel ratio (Retina 2, a plain monitor 1): Qt does not call resizeGL for it, and
+		// the old ratio would scale the mouse (a dragged brush ran ahead of the cursor) and the view
+		if ( devicePixelRatioF() != m_scale )
+			resizeGL( width(), height() );
 		if( ScreenUpdates_Enabled() && m_fbo->bind() ){
 			GlobalOpenGL_debugAssertNoErrors();
 			ModelBrowser_render();
@@ -1008,6 +1065,12 @@ protected:
 		}
 	}
 	void mouseDoubleClick(){
+		extern std::function<void( const char*, bool )> g_modelPick;
+		if ( g_modelPick ) { // a picker's: double click accepts
+			if ( m_modBro.m_currentFolder != nullptr && m_modBro.m_currentModelId >= 0 )
+				g_modelPick( StringStream<128>( m_modBro.m_currentFolderPath, std::next( m_modBro.m_currentFolder->m_files.begin(), m_modBro.m_currentModelId )->c_str() ), true );
+			return;
+		}
 		/* create misc_model */
 		if ( m_modBro.m_currentFolder != nullptr && m_modBro.m_currentModelId >= 0 ) {
 			UndoableCommand undo( "insertModel" );
@@ -1044,6 +1107,11 @@ protected:
 		}
 		if ( release == MousePresses::Left && m_modBro.m_move_amount < 16 && m_modBro.m_currentFolder != nullptr && m_modBro.m_currentModelId >= 0 ) { // assign model to selected entity nodes
 			const auto sstream = StringStream<128>( m_modBro.m_currentFolderPath, std::next( m_modBro.m_currentFolder->m_files.begin(), m_modBro.m_currentModelId )->c_str() );
+			extern std::function<void( const char*, bool )> g_modelPick;
+			if ( g_modelPick ) { // a picker's: it previews, not assigns
+				g_modelPick( sstream, false );
+				return;
+			}
 			class EntityVisitor : public SelectionSystem::Visitor
 			{
 				const char* m_filePath;
@@ -1122,6 +1190,35 @@ static void TreeView_onRowActivated( const QModelIndex& index ){
 }
 
 
+
+// a model picker's hook: clicks go to it (accept: a double click), not to the selected entities
+std::function<void( const char*, bool )> g_modelPick;
+
+// open the folder of a model path ("models/a/b.mdl") in the tree, as clicking it
+void ModelBrowser_showFolderOf( const char* path ){
+	auto *model = g_ModelBrowser.m_treeView != nullptr ? qobject_cast<QStandardItemModel*>( g_ModelBrowser.m_treeView->model() ) : nullptr;
+	if ( model == nullptr )
+		return;
+	QStringList dirs = QString( path ).replace( '\\', '/' ).split( '/', Qt::SkipEmptyParts );
+	if ( !dirs.isEmpty() )
+		dirs.removeLast(); // the file
+	QModelIndex index;
+	for ( int level = 0; level < dirs.size(); ++level ) {
+		QModelIndex child;
+		for ( int row = 0; row < model->rowCount( index ); ++row )
+			if ( model->index( row, 0, index ).data().toString().compare( dirs[level], Qt::CaseInsensitive ) == 0 )
+				child = model->index( row, 0, index );
+		if ( child.isValid() )
+			index = child;
+		else if ( level != 0 ) // the tree's root may be under "models/"
+			return;
+	}
+	if ( !index.isValid() )
+		return;
+	g_ModelBrowser.m_treeView->setCurrentIndex( index );
+	g_ModelBrowser.m_treeView->scrollTo( index );
+	TreeView_onRowActivated( index );
+}
 
 #if 0
 void modelFS_traverse( const ModelFS& modelFS ){
@@ -1272,7 +1369,10 @@ QWidget* ModelBrowser_constructWindow( QWidget* toplevel ){
 	splitter->addWidget( containerWidgetLeft );
 	splitter->addWidget( containerWidgetRight );
 	auto *vbox = new QVBoxLayout( containerWidgetLeft );
-	auto *hbox = new QHBoxLayout( containerWidgetRight );
+	auto *rightVbox = new QVBoxLayout( containerWidgetRight ); // sequence preview bar above the view
+	auto *hbox = new QHBoxLayout;
+	rightVbox->setContentsMargins( 0, 0, 0, 0 );
+	rightVbox->setSpacing( 0 );
 
 	hbox->setContentsMargins( 0, 0, 0, 0 );
 	vbox->setContentsMargins( 0, 0, 0, 0 );
@@ -1286,6 +1386,42 @@ QWidget* ModelBrowser_constructWindow( QWidget* toplevel ){
 		toolbar->setIconSize( QSize( iconSize, iconSize ) );
 
 		toolbar_append_button( toolbar, "Reload Model Folders Tree View", "refresh_modelstree.png", FreeCaller<void(), ModelBrowser_constructTree>() );
+	}
+	{	// sequence preview bar
+		auto *toolbar = new QToolBar;
+		rightVbox->addWidget( toolbar );
+		rightVbox->addLayout( hbox );
+
+		auto& modBro = g_ModelBrowser;
+		modBro.m_sequenceCombo = new QComboBox;
+		modBro.m_sequenceCombo->setToolTip( "Animation sequence of the selected model" );
+		modBro.m_sequenceCombo->setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Fixed );
+		modBro.m_sequenceCombo->setMaxVisibleItems( 30 );
+		toolbar->addWidget( modBro.m_sequenceCombo );
+		modBro.m_playButton = new QToolButton;
+		modBro.m_playButton->setText( "Play" );
+		modBro.m_playButton->setCheckable( true );
+		modBro.m_playButton->setToolTip( "Play the sequence on the selected model" );
+		toolbar->addWidget( modBro.m_playButton );
+
+		modBro.m_playTimer.setInterval( 33 );
+		QObject::connect( &modBro.m_playTimer, &QTimer::timeout, [](){
+			g_ModelBrowser.showPose( g_ModelBrowser.m_playClock.elapsed() / 1000.f );
+		} );
+		QObject::connect( modBro.m_playButton, &QToolButton::toggled, []( bool play ){
+			g_ModelBrowser.m_playButton->setText( play ? "Stop" : "Play" );
+			if ( play ) {
+				g_ModelBrowser.m_playClock.restart();
+				g_ModelBrowser.m_playTimer.start();
+			}
+			else
+				g_ModelBrowser.m_playTimer.stop();
+		} );
+		QObject::connect( modBro.m_sequenceCombo, &QComboBox::currentIndexChanged, []( int ){
+			g_ModelBrowser.m_playClock.restart();
+			g_ModelBrowser.showPose( 0 );
+		} );
+		modBro.animationSelectionChanged();
 	}
 	{	// TreeView
 		g_ModelBrowser.m_treeView = new TexBro_QTreeView;
@@ -1325,6 +1461,9 @@ QWidget* ModelBrowser_constructWindow( QWidget* toplevel ){
 
 void ModelBrowser_destroyWindow(){
 	g_ModelBrowser.m_gl_widget = nullptr;
+	g_ModelBrowser.m_playTimer.stop();
+	g_ModelBrowser.m_sequenceCombo = nullptr;
+	g_ModelBrowser.m_playButton = nullptr;
 }
 
 
@@ -1390,7 +1529,78 @@ void ModelBrowser_Destroy(){
 	delete g_modelGraph;
 }
 
+void ClassModels_clear();
 void ModelBrowser_flushReferences(){
 	ModelGraph_clear();
+	ClassModels_clear(); // the class picker's models hold references too
 	g_ModelBrowser.queueDraw();
+}
+
+// a model on its own for previews (the entity class picker): loaded once into a graph of its own, at the origin;
+// draws it and grows mins / maxs by its bounds, false while it isn't loaded (no such model)
+namespace ClassModels
+{
+	class Observer final : public scene::Instantiable::Observer
+	{
+	public:
+		std::map<const scene::Node*, scene::Instance*> m_models; // the model's instance, by its ModelNode
+		void insert( scene::Instance* instance ) override {
+			if ( instance->path().size() == 3 )
+				m_models[&instance->path().parent().get()] = instance;
+		}
+		void erase( scene::Instance* instance ) override {
+			if ( instance->path().size() == 3 )
+				m_models.erase( &instance->path().parent().get() );
+		}
+	};
+	Observer observer;
+	ModelGraph* graph = nullptr;
+	std::map<std::string, scene::Node*> nodes;
+}
+void ClassModels_clear(){ // its models go with the map's: references flushed (map change, exit)
+	if ( ClassModels::graph != nullptr )
+		ClassModels::graph->clear();
+	ClassModels::nodes.clear();
+}
+// the class grid's copy of a model (loaded once), not in the map: the Choreo Scene's stand-in for actors not in the map
+scene::Instance* ClassModels_instance( const char* path );
+ModelAnimated* ModelPreview_animated( const char* path ){
+	scene::Instance* instance = ClassModels_instance( path );
+	return instance != nullptr ? InstanceTypeCast<ModelAnimated>::cast( *instance ) : nullptr;
+}
+scene::Instance* ClassModels_instance( const char* path ){
+	using namespace ClassModels;
+	if ( graph == nullptr ) {
+		graph = new ModelGraph( observer );
+		graph->insert_root( ( new ModelGraphRoot )->node() );
+	}
+	scene::Node*& node = nodes[path];
+	if ( node == nullptr ) {
+		extern bool g_modelLoadQuiet; // referencecache.cpp
+		g_modelLoadQuiet = true;
+		auto* modelNode = new ModelNode;
+		modelNode->setModel( path );
+		NodeSmartReference ref( modelNode->node() );
+		Node_getTraversable( graph->root() )->insert( ref );
+		node = &modelNode->node();
+		g_modelLoadQuiet = false;
+	}
+	const auto found = observer.m_models.find( node );
+	return found == observer.m_models.end() ? nullptr : found->second;
+}
+bool ModelPreview_drawModel( const char* path, Renderer& renderer, const VolumeTest& view, Vector3& mins, Vector3& maxs ){
+	scene::Instance* found = ClassModels_instance( path );
+	if ( found == nullptr )
+		return false;
+	scene::Instance& instance = *found;
+	if ( Renderable* renderable = Instance_getRenderable( instance ) )
+		renderable->renderSolid( renderer, view );
+	const AABB& bounds = instance.worldAABB();
+	if ( !aabb_valid( bounds ) || bounds.extents == Vector3( 0, 0, 0 ) )
+		return false;
+	for ( int i = 0; i < 3; ++i ) {
+		mins[i] = std::min( mins[i], bounds.origin[i] - bounds.extents[i] );
+		maxs[i] = std::max( maxs[i], bounds.origin[i] + bounds.extents[i] );
+	}
+	return true;
 }
