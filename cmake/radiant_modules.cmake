@@ -78,8 +78,6 @@ radiant_add_module(entity
 		${PROJECT_SOURCE_DIR}/modules/entity/skincache.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/targetable.cpp
 	DEPENDENCIES
-		sourcepp::kvpp
-		sourcepp::vtfpp
 		Qt6::Core
 		Qt6::Gui
 		Qt6::Widgets
@@ -112,7 +110,6 @@ radiant_add_module(image
 		cradiant-library-crnlib
 		cradiant-library-webplib
 		cradiant-library-stb
-		sourcepp::vtfpp
 )
 
 if(RADIANT_USE_ASSIMP)
@@ -156,7 +153,6 @@ radiant_add_module(model
 		Qt6::Svg
 		Qt6::OpenGL
 		Qt6::OpenGLWidgets
-		sourcepp::mdlpp
 )
 
 radiant_add_module(mapq3
@@ -169,8 +165,6 @@ radiant_add_module(mapq3
 radiant_add_module(mapvmf
 	SOURCES
 		${PROJECT_SOURCE_DIR}/modules/mapvmf/plugin.cpp
-	DEPENDENCIES
-		sourcepp::kvpp
 )
 
 radiant_add_module(mapxml
@@ -189,8 +183,6 @@ radiant_add_module(shaders
 	DEPENDENCIES
 		cradiant-library-commandlib
 		LibXml2::LibXml2
-		sourcepp::kvpp
-		sourcepp::vtfpp
 )
 
 radiant_add_module(vfspk3

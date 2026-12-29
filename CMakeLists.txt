@@ -285,10 +285,6 @@ target_link_libraries(radiant
 		cradiant-library-l_net
 		cradiant-library-xmllib
 		cradiant-library-quickhull
-		sourcepp::toolpp
-		sourcepp::steampp
-		sourcepp::vtfpp
-		sourcepp_compression
 		$<$<BOOL:${APPLE}>:-Wl,-framework,AudioToolbox>
 		$<$<BOOL:${APPLE}>:-Wl,-framework,CoreFoundation>
 		$<$<BOOL:${WIN32}>:ws2_32>

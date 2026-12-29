@@ -21,6 +21,9 @@
 
 #pragma once
 
+#include <string>
+#include <unordered_map>
+
 extern std::unordered_map<std::string, size_t> g_entityFlagFields;
 
 class QWidget* EntityInspector_constructWindow( QWidget* parent );

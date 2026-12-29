@@ -20,6 +20,7 @@
  */
 
 #include "entity.h"
+#include <string>
 bool ResponseContext_dialog( const char* current, std::string& result ); // choreowindow.cpp
 #include <set>
 

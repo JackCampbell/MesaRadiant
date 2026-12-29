@@ -1180,10 +1180,10 @@ void Build_refreshMenu( QMenu* menu ){
 }
 
 
-namespace
-{
 #include "os/path.h"
 
+namespace
+{
 CopiedString g_buildMenu;
 
 const char* g_buildMenuFullPah(){

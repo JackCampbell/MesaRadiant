@@ -1,5 +1,6 @@
 // macOS only, apart: CoreFoundation's MacTypes.h clashes with the editor's own names (Handle)
 #ifdef __APPLE__
+#include <initializer_list>
 #include <CoreFoundation/CoreFoundation.h>
 
 // macOS puts Start Dictation, Emoji & Symbols and AutoFill in any Edit menu: not this editor's.
