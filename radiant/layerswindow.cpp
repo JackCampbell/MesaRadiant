@@ -207,7 +207,7 @@ void items_iterate_recursively( QTreeWidgetItem *item, Functor&& functor ){
 
 Layer::iterator item_getLayerIterator( QTreeWidgetItem *item ){
 #ifndef _WIN32
-	// WifeRadiant FIXME: figure out why this was here in the first place
+	// CRadiant FIXME: figure out why this was here in the first place
 	static_assert( sizeof( Layer::iterator ) == sizeof( size_t ) );
 #endif
 	size_t layer = item->data( Column::name, Qt::ItemDataRole::UserRole ).value<size_t>();
@@ -580,7 +580,7 @@ void Scene_ExpandSelectionToLayers(){
 
 #include "commands.h"
 void Layers_registerCommands(){
-	GlobalCommands_insert( "ExpandSelectionToLayers", makeCallbackF( Scene_ExpandSelectionToLayers ), QKeySequence( "Ctrl+Q" ) );
+	GlobalCommands_insert( "ExpandSelectionToLayers", makeCallbackF( Scene_ExpandSelectionToLayers ), QKeySequence( "Ctrl+Shift+Q" ) ); // Ctrl+Q is Cmd+Q on macOS: Quit
 	GlobalCommands_insert( "LayersMenu", makeCallbackF( context_moveto_menu ), QKeySequence( "Shift+Q" ) );
 }
 

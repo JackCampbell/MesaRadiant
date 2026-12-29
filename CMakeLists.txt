@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.27)
-project(WifeRadiant LANGUAGES C CXX VERSION 2.0.0 DESCRIPTION "The open-source, cross-platform level editor for idTech, Source Engine, and GoldSrc based games.")
+project(MesaRadiant LANGUAGES C CXX VERSION 2.0.0 DESCRIPTION "The open-source, cross-platform level editor for idTech, Source Engine, and GoldSrc based games.")
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 
 # global options
@@ -95,7 +95,7 @@ endif()
 
 function(radiant_add_library name)
 	cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "SOURCES;INCLUDE_DIRECTORIES;DEPENDENCIES;COMPILE_DEFINITIONS;COMPILE_OPTIONS")
-	set(target "wiferadiant-library-${name}")
+	set(target "cradiant-library-${name}")
 	add_library(${target} STATIC ${ARG_SOURCES})
 	radiant_add_common(${target})
 	target_link_libraries(${target}
@@ -121,7 +121,7 @@ include(radiant_libs)
 # radiant
 
 if(WIN32)
-	set(RADIANT_RC_ORIGINAL_FILENAME "WifeRadiant.${RADIANT_EXECUTABLE_SUFFIX}")
+	set(RADIANT_RC_ORIGINAL_FILENAME "MesaRadiant.${RADIANT_EXECUTABLE_SUFFIX}")
 	set(RADIANT_RC_ICON_FILENAME "${PROJECT_SOURCE_DIR}/resources/bitmaps/logo.ico")
 	set(RADIANT_RC_FILEVERSION "${RADIANT_VERSION_MAJOR},${RADIANT_VERSION_MINOR},${RADIANT_VERSION_PATCH},0")
 	configure_file("${PROJECT_SOURCE_DIR}/radiant/radiant.rc.in" "${PROJECT_BINARY_DIR}/radiant.rc" @ONLY)
@@ -130,9 +130,13 @@ endif()
 qt_add_executable(radiant WIN32
 	${PROJECT_SOURCE_DIR}/radiant/autosave.cpp
 	${PROJECT_SOURCE_DIR}/radiant/brushmanip.cpp
+	${PROJECT_SOURCE_DIR}/radiant/physicssim.cpp
+	${PROJECT_SOURCE_DIR}/radiant/groups.cpp
+	${PROJECT_SOURCE_DIR}/radiant/macos.cpp
 	${PROJECT_SOURCE_DIR}/radiant/brushmodule.cpp
 	${PROJECT_SOURCE_DIR}/radiant/brushnode.cpp
 	${PROJECT_SOURCE_DIR}/radiant/brush.cpp
+	${PROJECT_SOURCE_DIR}/radiant/displacement.cpp
 	${PROJECT_SOURCE_DIR}/radiant/brush_primit.cpp
 	${PROJECT_SOURCE_DIR}/radiant/brushtokens.cpp
 	${PROJECT_SOURCE_DIR}/radiant/brushxml.cpp
@@ -173,6 +177,10 @@ qt_add_executable(radiant WIN32
 	${PROJECT_SOURCE_DIR}/radiant/main.cpp
 	${PROJECT_SOURCE_DIR}/radiant/map.cpp
 	${PROJECT_SOURCE_DIR}/radiant/modelwindow.cpp
+	${PROJECT_SOURCE_DIR}/radiant/particlewindow.cpp
+	${PROJECT_SOURCE_DIR}/radiant/soundwindow.cpp
+	${PROJECT_SOURCE_DIR}/radiant/soundmix.cpp
+	${PROJECT_SOURCE_DIR}/radiant/choreowindow.cpp
 	${PROJECT_SOURCE_DIR}/radiant/mru.cpp
 	${PROJECT_SOURCE_DIR}/radiant/nullmodel.cpp
 	${PROJECT_SOURCE_DIR}/radiant/parse.cpp
@@ -228,37 +236,6 @@ qt_add_resources(radiant "radiant"
 		"${PROJECT_SOURCE_DIR}/resources"
 )
 
-if(APPLE)
-	# FIXME: shitty hack
-	add_custom_command(
-		TARGET radiant
-		POST_BUILD
-		COMMAND ${CMAKE_COMMAND} -E copy_directory "${RADIANT_INSTALL_PREFIX}/gamepacks/" "${RADIANT_INSTALL_PREFIX}/WifeRadiant.app/Contents/Resources/gamepacks/"
-		VERBATIM
-	)
-	set(radiant_icon_macos "${PROJECT_SOURCE_DIR}/resources/bitmaps/wiferadiant.icns")
-	set_source_files_properties(${RADIANT_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
-	set_source_files_properties(${radiant_icon_macos} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
-	set_target_properties(radiant
-		PROPERTIES
-			MACOSX_BUNDLE TRUE
-			MACOSX_BUNDLE_BUNDLE_NAME "${PROJECT_NAME}"
-			MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-			MACOSX_BUNDLE_GUI_IDENTIFIER "biz.wifesoft-gameware.wiferadiant"
-			MACOSX_BUNDLE_ICON_FILE "wiferadiant.icns"
-	)
-	qt_generate_deploy_app_script(
-		TARGET radiant
-		OUTPUT_SCRIPT radiant_deploy_script
-		NO_UNSUPPORTED_PLATFORM_ERROR
-	)
-	install(TARGETS radiant
-		BUNDLE DESTINATION ${RADIANT_INSTALL_PREFIX}
-		RUNTIME DESTINATION ${RADIANT_INSTALL_PREFIX}
-	)
-	install(SCRIPT ${radiant_deploy_script})
-endif()
-
 target_include_directories(radiant
 	PRIVATE
 		${PROJECT_SOURCE_DIR}/include
@@ -268,14 +245,14 @@ target_include_directories(radiant
 if(EMSCRIPTEN)
 	set_target_properties(radiant
 		PROPERTIES
-			OUTPUT_NAME WifeRadiant
+			OUTPUT_NAME MesaRadiant
 			LIBRARY_OUTPUT_DIRECTORY ${RADIANT_INSTALL_PREFIX}
 			RUNTIME_OUTPUT_DIRECTORY ${RADIANT_INSTALL_PREFIX}
 	)
 else()
 	set_target_properties(radiant
 		PROPERTIES
-			OUTPUT_NAME WifeRadiant
+			OUTPUT_NAME MesaRadiant
 			LIBRARY_OUTPUT_DIRECTORY $<1:${RADIANT_INSTALL_PREFIX}>
 			RUNTIME_OUTPUT_DIRECTORY $<1:${RADIANT_INSTALL_PREFIX}>
 	)
@@ -290,24 +267,26 @@ target_link_libraries(radiant
 		Qt6::OpenGL
 		Qt6::OpenGLWidgets
 		LibXml2::LibXml2
-		wiferadiant-library-commandlib
-		wiferadiant-library-gtkutil
-		wiferadiant-library-l_net
-		wiferadiant-library-xmllib
-		wiferadiant-library-quickhull
+		cradiant-library-commandlib
+		cradiant-library-gtkutil
+		cradiant-library-l_net
+		cradiant-library-xmllib
+		cradiant-library-quickhull
 		sourcepp::toolpp
 		sourcepp::steampp
+		sourcepp::vtfpp
+		sourcepp_compression
+		$<$<BOOL:${APPLE}>:-Wl,-framework,AudioToolbox>
+		$<$<BOOL:${APPLE}>:-Wl,-framework,CoreFoundation>
 		$<$<BOOL:${WIN32}>:ws2_32>
 		$<$<BOOL:${WIN32}>:dbghelp>
 		$<$<PLATFORM_ID:Haiku>:network>
 )
 
-if(NOT APPLE)
-	file(GLOB RADIANT_DATA_FILES "${PROJECT_SOURCE_DIR}/resources/*")
-	file(COPY ${RADIANT_DATA_FILES} DESTINATION "${RADIANT_INSTALL_PREFIX}/")
-	# file(COPY "${PROJECT_SOURCE_DIR}/docs" DESTINATION "${RADIANT_INSTALL_PREFIX}/")
-	file(WRITE "${RADIANT_INSTALL_PREFIX}/settings/settings.txt" "local settings go here")
-endif()
+file(GLOB RADIANT_DATA_FILES "${PROJECT_SOURCE_DIR}/resources/*")
+file(COPY ${RADIANT_DATA_FILES} DESTINATION "${RADIANT_INSTALL_PREFIX}/")
+# file(COPY "${PROJECT_SOURCE_DIR}/docs" DESTINATION "${RADIANT_INSTALL_PREFIX}/")
+file(WRITE "${RADIANT_INSTALL_PREFIX}/settings/settings.txt" "local settings go here")
 
 # docs
 

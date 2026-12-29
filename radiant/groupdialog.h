@@ -40,4 +40,5 @@ typedef ConstPointerCaller<char, void(const StringImportCallback&), RawStringExp
 QWidget* GroupDialog_addPage( const char* tabLabel, QWidget* widget, const StringExportCallback& title );
 
 void GroupDialog_showPage( QWidget* page );
+void GroupDialog_raisePage( QWidget* page );
 void GroupDialog_updatePageTitle( QWidget* page );

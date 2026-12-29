@@ -19,6 +19,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <QToolBar>
 #include "guisettings.h"
 
 #include <optional>
@@ -27,6 +28,8 @@
 #include <QWidget>
 #include <QMainWindow>
 #include <QSplitter>
+#include <QGuiApplication>
+#include <QScreen>
 
 class GuiSetting
 {
@@ -38,7 +41,7 @@ public:
 	inline static QSettings& qsettings(){
 		return m_qsettings.has_value()
 			 ? m_qsettings.value()
-		     : m_qsettings.emplace( QCoreApplication::organizationName(), QCoreApplication::applicationName() );
+		     : m_qsettings.emplace( "CRadiant", "CRadiant" ); // the name it had: window layouts saved then are kept
 	}
 	GuiSetting( const char* path ) : m_path( path ){}
 	virtual ~GuiSetting() = default;
@@ -54,6 +57,8 @@ public:
 		if( const QByteArray geometry = qsettings().value( m_path, QByteArray() ).toByteArray(); !geometry.isEmpty() ){
 			m_window->restoreGeometry( geometry );
 			m_wantSave = true;
+			m_window->installEventFilter( this ); // on show: back on a screen, if saved on one that's gone or smaller now
+			m_checkScreen = true;
 		}
 		else{
 			if( w > 0 && h > 0 )
@@ -75,7 +80,17 @@ public:
 			qsettings().setValue( m_path, m_window->saveGeometry() );
 	}
 protected:
+	bool m_checkScreen{};
 	bool eventFilter( QObject *obj, QEvent *event ) override {
+		if( m_checkScreen ){
+			if( event->type() == QEvent::Show ){
+				m_checkScreen = false;
+				m_window->removeEventFilter( this );
+				if( QGuiApplication::screenAt( m_window->frameGeometry().center() ) == nullptr )
+					m_window->move( QGuiApplication::primaryScreen()->availableGeometry().topLeft() + QPoint( 40, 40 ) );
+			}
+			return QObject::eventFilter( obj, event );
+		}
 		// deal with the case w/o restoreGeometry() or move():
 		// when window is closed via VM means (gui cross, alt+f4), pos is defaulted on next show() (np with hide() )
 		// upd: problem with hide() too, defaulted size too
@@ -94,8 +109,25 @@ class MainWindowSetting : public GuiSetting
 	QMainWindow * const m_window;
 public:
 	MainWindowSetting( QMainWindow *window, const char *path ) : GuiSetting( path ), m_window( window ){
-		if( const QByteArray state = qsettings().value( m_path, QByteArray() ).toByteArray(); !state.isEmpty() )
+		if( const QByteArray state = qsettings().value( m_path, QByteArray() ).toByteArray(); !state.isEmpty() ){
+			// a toolbar the saved state doesn't know would be squeezed in at the row's end: put it before the next one
+			// (in the order they were made) in its area that the state does know
+			const auto known = [&state]( const QToolBar *toolbar ){
+				QByteArray name; // the state holds object names as UTF-16BE
+				for( const QChar c : toolbar->objectName() )
+					name.append( char( c.unicode() >> 8 ) ).append( char( c.unicode() & 0xff ) );
+				return state.contains( name );
+			};
+			const QList<QToolBar*> toolbars = m_window->findChildren<QToolBar*>( Qt::FindDirectChildrenOnly );
 			m_window->restoreState( state );
+			for( int i = 0; i < toolbars.size(); ++i )
+				if( !known( toolbars[i] ) )
+					for( int j = i + 1; j < toolbars.size(); ++j )
+						if( known( toolbars[j] ) && m_window->toolBarArea( toolbars[j] ) == m_window->toolBarArea( toolbars[i] ) ){
+							m_window->insertToolBar( toolbars[j], toolbars[i] );
+							break;
+						}
+		}
 		else
 			m_window->showMaximized();
 	}

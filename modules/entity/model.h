@@ -54,6 +54,7 @@ public:
 	void unrealise() override {
 		if ( m_node != 0 ) {
 			m_traverse.erase( *m_node );
+			m_node = 0; // erased: a second unrealise has nothing to take out
 		}
 	}
 

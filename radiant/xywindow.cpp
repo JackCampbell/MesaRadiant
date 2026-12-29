@@ -41,6 +41,10 @@
 #include <QOpenGLWidget>
 #include <QMouseEvent>
 #include <QTimer>
+#include <QSlider>
+#include <QLabel>
+#include <QHBoxLayout>
+#include <QGridLayout>
 
 #include "generic/callback.h"
 #include "string/string.h"
@@ -477,6 +481,10 @@ protected:
 	}
 	void paintGL() override
 	{
+		// moved to a screen with another pixel ratio (Retina 2, a plain monitor 1): Qt does not call resizeGL for it, and
+		// the old ratio would scale the mouse (a dragged brush ran ahead of the cursor) and the view
+		if ( devicePixelRatioF() != m_scale )
+			resizeGL( width(), height() );
 		if( m_fbo->m_samples != g_xywindow_globals_private.m_MSAA ){
 			delete m_fbo;
 			m_fbo = new FBO( m_xywnd.Width(), m_xywnd.Height(), false, g_xywindow_globals_private.m_MSAA );
@@ -579,7 +587,6 @@ XYWnd::XYWnd() :
 	updateModelview();
 
 	AddSceneChangeCallback( ReferenceCaller<XYWnd, void(), &XYWnd_Update>( *this ) );
-	AddCameraMovedCallback( MemberCaller<XYWnd, void(), &XYWnd::queueDraw>( *this ) );
 
 	onMouseDown.connectLast( makeSignalHandler3( MouseDownCaller(), *this ) );
 }
@@ -967,7 +974,24 @@ bool isClipperMode(){
 void XYWnd::mouseDown( const WindowVector& position, ButtonIdentifier button, ModifierFlags modifiers ){
 	XY_MouseDown( static_cast<int>( position.x() ), static_cast<int>( position.y() ), buttons_for_button_and_modifiers( button, modifiers ) );
 }
+static std::function<void( const Vector3&, int )> g_xyPointPick;
+static bool g_xyPointPicked = false; // its mouse up isn't the view's either
+
+void XYWnd_pickPoint( std::function<void( const Vector3& point, int depthAxis )> pick ){
+	g_xyPointPick = std::move( pick );
+}
+bool XYWnd_pickingPoint(){
+	return static_cast<bool>( g_xyPointPick );
+}
+
 void XYWnd::XY_MouseDown( int x, int y, unsigned int buttons ){
+	if ( g_xyPointPick && buttons == RAD_LBUTTON ) {
+		NDIM1NDIM2( m_viewType )
+		const auto pick = std::exchange( g_xyPointPick, nullptr );
+		g_xyPointPicked = true;
+		pick( XY_ToPoint( x, y, true ), 3 - nDim1 - nDim2 );
+		return;
+	}
 	if ( buttons == Move_buttons() ) {
 		Move_Begin();
 		EntityCreate_MouseDown( x, y );
@@ -996,6 +1020,9 @@ void XYWnd::XY_MouseDown( int x, int y, unsigned int buttons ){
 }
 
 void XYWnd::XY_MouseUp( int x, int y, unsigned int buttons ){
+	if ( std::exchange( g_xyPointPicked, false ) ) {
+		return;
+	}
 	if ( m_move_started ) {
 		Move_End();
 		EntityCreate_MouseUp( x, y );
@@ -1846,7 +1873,56 @@ void XYWnd::XY_Draw(){
 	{
 		XYRenderer renderer( globalstate, m_state_selected );
 
-		Scene_Render( renderer, m_view );
+		// Depth Clip: only what lies within the radius of the camera along this view's depth axis (a floor of a tall map),
+		// and the selection wherever it is (with what shares its bounds)
+		// ponytail: drawing only; a click can still select what the clip hides
+		class DepthClip final : public VolumeTest
+		{
+			const VolumeTest& m_view;
+			const int m_axis;
+			const float m_min, m_max;
+			const bool m_selection = GlobalSelectionSystem().countSelected() != 0;
+			const AABB m_selected = m_selection ? GlobalSelectionSystem().getBoundsSelected() : AABB();
+			VolumeIntersectionValue clip( const AABB& box, VolumeIntersectionValue inView ) const {
+				const float lo = box.origin[m_axis] - box.extents[m_axis], hi = box.origin[m_axis] + box.extents[m_axis];
+				if ( inView == c_volumeOutside )
+					return c_volumeOutside;
+				if ( m_selection && aabb_intersects_aabb( box, m_selected ) )
+					return c_volumePartial; // its parts are tested again: the selected ones pass here too
+				if ( hi < m_min || lo > m_max )
+					return c_volumeOutside;
+				return lo >= m_min && hi <= m_max ? inView : c_volumePartial;
+			}
+		public:
+			DepthClip( const VolumeTest& view, int axis, float centre, float radius )
+				: m_view( view ), m_axis( axis ), m_min( centre - radius ), m_max( centre + radius ){
+			}
+			bool TestPoint( const Vector3& point ) const override {
+				return ( ( point[m_axis] >= m_min && point[m_axis] <= m_max ) || ( m_selection && aabb_intersects_point( m_selected, point ) ) ) && m_view.TestPoint( point );
+			}
+			bool TestLine( const Segment& segment ) const override { return m_view.TestLine( segment ); }
+			bool TestPlane( const Plane3& plane ) const override { return m_view.TestPlane( plane ); }
+			bool TestPlane( const Plane3& plane, const Matrix4& localToWorld ) const override { return m_view.TestPlane( plane, localToWorld ); }
+			VolumeIntersectionValue TestAABB( const AABB& aabb ) const override {
+				return clip( aabb, m_view.TestAABB( aabb ) );
+			}
+			VolumeIntersectionValue TestAABB( const AABB& aabb, const Matrix4& localToWorld ) const override {
+				return clip( aabb_for_oriented_aabb_safe( aabb, localToWorld ), m_view.TestAABB( aabb, localToWorld ) );
+			}
+			bool fill() const override { return m_view.fill(); }
+			const Matrix4& GetViewport() const override { return m_view.GetViewport(); }
+			const Matrix4& GetProjection() const override { return m_view.GetProjection(); }
+			const Matrix4& GetModelview() const override { return m_view.GetModelview(); }
+			const Matrix4& GetViewMatrix() const override { return m_view.GetViewMatrix(); }
+			const Vector3& getViewer() const override { return m_view.getViewer(); }
+			const Vector3& getViewDir() const override { return m_view.getViewDir(); }
+		};
+		if ( g_xywindow_globals.m_bDepthClip && g_pParentWnd->GetCamWnd() != nullptr ) {
+			const DepthClip volume( m_view, m_viewType, Camera_getOrigin( *g_pParentWnd->GetCamWnd() )[m_viewType], float( g_xywindow_globals.m_depthClip ) );
+			Scene_Render( renderer, volume );
+		}
+		else
+			Scene_Render( renderer, m_view );
 
 		GlobalOpenGL_debugAssertNoErrors();
 		renderer.render( m_modelview, m_projection );
@@ -2058,6 +2134,18 @@ void ShowNamesToggle(){
 	UpdateAllWindows();
 }
 
+void ShowTargetLabelsExport( const BoolImportCallback& importer ){
+	importer( GlobalEntityCreator().getShowTargetLabels() );
+}
+typedef FreeCaller<void(const BoolImportCallback&), ShowTargetLabelsExport> ShowTargetLabelsExportCaller;
+ShowTargetLabelsExportCaller g_show_target_labels_caller;
+ToggleItem g_show_target_labels( g_show_target_labels_caller );
+void ShowTargetLabelsToggle(){
+	GlobalEntityCreator().setShowTargetLabels( !GlobalEntityCreator().getShowTargetLabels() );
+	g_show_target_labels.update();
+	UpdateAllWindows();
+}
+
 void ShowBboxesExport( const BoolImportCallback& importer ){
 	importer( GlobalEntityCreator().getShowBboxes() );
 }
@@ -2122,6 +2210,49 @@ void ShowAxesToggle(){
 	XY_UpdateAllWindows();
 }
 
+
+ToggleItem g_depthClip_item( BoolExportCaller( g_xywindow_globals.m_bDepthClip ) );
+static void DepthClip_set( bool value ){
+	g_xywindow_globals.m_bDepthClip = value;
+	g_depthClip_item.update();
+	XY_UpdateAllWindows();
+}
+static void DepthClipToggle(){
+	DepthClip_set( !g_xywindow_globals.m_bDepthClip );
+}
+
+// Lock Camera: the 2D views keep the camera in their centre as it moves
+bool g_xyLockCamera = false;
+ToggleItem g_xyLockCamera_item{ BoolExportCaller( g_xyLockCamera ) };
+static void XY_followCamera(){
+	if ( g_xyLockCamera && g_pParentWnd != nullptr && g_pParentWnd->GetCamWnd() != nullptr ) {
+		const Vector3 origin = Camera_getOrigin( *g_pParentWnd->GetCamWnd() );
+		g_pParentWnd->forEachXYWnd( [&origin]( XYWnd* xywnd ){ xywnd->SetOrigin( origin ); } );
+	}
+}
+// the camera moved or turned: the 2D views show it (and follow it when locked), but redrawn at most 10 times a second,
+// a big map's 2D redraws on every mouse move slowed the camera's turning (its FPS counter times the 3D frame only)
+static void XY_cameraMoved(){
+	static QTimer* timer = nullptr;
+	if ( timer == nullptr ) {
+		timer = new QTimer;
+		timer->setSingleShot( true );
+		timer->setInterval( 100 );
+		QObject::connect( timer, &QTimer::timeout, []{
+			if ( g_pParentWnd == nullptr )
+				return;
+			XY_followCamera();
+			g_pParentWnd->forEachXYWnd( []( XYWnd* xywnd ){ xywnd->queueDraw(); } );
+		} );
+	}
+	if ( !timer->isActive() )
+		timer->start();
+}
+static void XYLockCameraToggle(){
+	g_xyLockCamera = !g_xyLockCamera;
+	g_xyLockCamera_item.update();
+	XY_followCamera();
+}
 
 ToggleItem g_show_workzone( BoolExportCaller( g_xywindow_globals_private.show_workzone ) );
 void ShowWorkzoneToggle(){
@@ -2218,12 +2349,16 @@ void XYShow_registerCommands(){
 
 	GlobalToggles_insert( "ShowAngles", makeCallbackF( ShowAnglesToggle ), ToggleItem::AddCallbackCaller( g_show_angles ) );
 	GlobalToggles_insert( "ShowNames", makeCallbackF( ShowNamesToggle ), ToggleItem::AddCallbackCaller( g_show_names ) );
+	GlobalToggles_insert( "ShowTargetLabels", makeCallbackF( ShowTargetLabelsToggle ), ToggleItem::AddCallbackCaller( g_show_target_labels ) );
 	GlobalToggles_insert( "ShowBboxes", makeCallbackF( ShowBboxesToggle ), ToggleItem::AddCallbackCaller( g_show_bboxes ) );
 	GlobalToggles_insert( "ShowConnections", makeCallbackF( ShowConnectionsToggle ), ToggleItem::AddCallbackCaller( g_show_connections ) );
 	GlobalToggles_insert( "ShowBlocks", makeCallbackF( ShowBlocksToggle ), ToggleItem::AddCallbackCaller( g_show_blocks ) );
 	GlobalToggles_insert( "ShowCoordinates", makeCallbackF( ShowCoordinatesToggle ), ToggleItem::AddCallbackCaller( g_show_coordinates ) );
 	GlobalToggles_insert( "ShowWindowOutline", makeCallbackF( ShowOutlineToggle ), ToggleItem::AddCallbackCaller( g_show_outline ) );
 	GlobalToggles_insert( "ShowAxes", makeCallbackF( ShowAxesToggle ), ToggleItem::AddCallbackCaller( g_show_axes ) );
+	GlobalToggles_insert( "XYLockCamera", makeCallbackF( XYLockCameraToggle ), ToggleItem::AddCallbackCaller( g_xyLockCamera_item ) );
+	AddCameraMovedCallback( FreeCaller<void(), XY_cameraMoved>() );
+	GlobalToggles_insert( "XYDepthClip", makeCallbackF( DepthClipToggle ), ToggleItem::AddCallbackCaller( g_depthClip_item ) );
 	GlobalToggles_insert( "ShowWorkzone2d", makeCallbackF( ShowWorkzoneToggle ), ToggleItem::AddCallbackCaller( g_show_workzone ) );
 }
 
@@ -2236,6 +2371,28 @@ void XYWnd_registerShortcuts(){
 
 void Orthographic_constructPreferences( PreferencesPage& page ){
 	page.appendCheckBox( "", "Solid selection boxes ( no stipple )", g_xywindow_globals.m_bNoStipple );
+	page.appendCheckBox( "", "Depth Clip (only what is near the camera's depth)",
+	    FreeCaller<void(bool), DepthClip_set>(),
+	    BoolExportCaller( g_xywindow_globals.m_bDepthClip ) );
+	{
+		auto *slider = new QSlider( Qt::Horizontal );
+		slider->setRange( 1, 256 ); // x 16 units
+		slider->setValue( g_xywindow_globals.m_depthClip / 16 );
+		auto *label = new QLabel;
+		const auto show = [label]( int v ){ label->setText( QString( "%1 units" ).arg( v * 16 ) ); };
+		show( slider->value() );
+		QObject::connect( slider, &QSlider::valueChanged, [show]( int v ){
+			show( v );
+			g_xywindow_globals.m_depthClip = v * 16;
+			XY_UpdateAllWindows();
+		} );
+		auto *box = new QHBoxLayout;
+		box->addWidget( slider, 1 );
+		box->addWidget( label );
+		const int row = page.grid()->rowCount();
+		page.grid()->addWidget( new QLabel( "Depth Clip radius" ), row, 0 );
+		page.grid()->addLayout( box, row, 1 );
+	}
 	//page.appendCheckBox( "", "Display size info", g_xywindow_globals_private.m_bShowSize );
 	page.appendCheckBox( "", "Chase mouse during drags", g_xywindow_globals_private.m_bChaseMouse );
 	page.appendCheckBox( "", "Zoom to Mouse pointer", g_xywindow_globals_private.m_bZoomToPointer );
@@ -2268,7 +2425,11 @@ void XYWindow_Construct(){
 	GlobalToggles_insert( "ToggleView", ToggleShown::ToggleCaller( g_xy_top_shown ), ToggleItem::AddCallbackCaller( g_xy_top_shown.m_item ) );
 	GlobalToggles_insert( "ToggleSideView", ToggleShown::ToggleCaller( g_yz_side_shown ), ToggleItem::AddCallbackCaller( g_yz_side_shown.m_item ) );
 	GlobalToggles_insert( "ToggleFrontView", ToggleShown::ToggleCaller( g_xz_front_shown ), ToggleItem::AddCallbackCaller( g_xz_front_shown.m_item ) );
+#ifdef __APPLE__ // Qt's Ctrl is the Command key there, and Command+Tab is the system's app switcher: the Control key
+	GlobalCommands_insert( "NextView", makeCallbackF( XY_NextView ), QKeySequence( "Meta+Tab" ) );
+#else
 	GlobalCommands_insert( "NextView", makeCallbackF( XY_NextView ), QKeySequence( "Ctrl+Tab" ) );
+#endif
 	GlobalCommands_insert( "ZoomIn", makeCallbackF( XY_ZoomIn ) );
 	GlobalCommands_insert( "ZoomOut", makeCallbackF( XY_ZoomOut ), QKeySequence( "Insert" ) );
 	GlobalCommands_insert( "ViewTop", makeCallbackF( XY_Top ), QKeySequence( Qt::KeypadModifier, Qt::Key_7 ) );
@@ -2283,10 +2444,15 @@ void XYWindow_Construct(){
 	GlobalPreferenceSystem().registerPreference( "ChaseMouse", BoolImportStringCaller( g_xywindow_globals_private.m_bChaseMouse ), BoolExportStringCaller( g_xywindow_globals_private.m_bChaseMouse ) );
 	GlobalPreferenceSystem().registerPreference( "ShowSize2d", BoolImportStringCaller( g_xywindow_globals_private.m_bShowSize ), BoolExportStringCaller( g_xywindow_globals_private.m_bShowSize ) );
 	GlobalPreferenceSystem().registerPreference( "ShowCrosshair", BoolImportStringCaller( g_bCrossHairs ), BoolExportStringCaller( g_bCrossHairs ) );
+	GlobalPreferenceSystem().registerPreference( "XYLockCamera", BoolImportStringCaller( g_xyLockCamera ), BoolExportStringCaller( g_xyLockCamera ) );
+	GlobalPreferenceSystem().registerPreference( "XYDepthClip", BoolImportStringCaller( g_xywindow_globals.m_bDepthClip ), BoolExportStringCaller( g_xywindow_globals.m_bDepthClip ) );
+	GlobalPreferenceSystem().registerPreference( "XYDepthClipRadius", IntImportStringCaller( g_xywindow_globals.m_depthClip ), IntExportStringCaller( g_xywindow_globals.m_depthClip ) );
 	GlobalPreferenceSystem().registerPreference( "NoStipple", BoolImportStringCaller( g_xywindow_globals.m_bNoStipple ), BoolExportStringCaller( g_xywindow_globals.m_bNoStipple ) );
 	GlobalPreferenceSystem().registerPreference( "SI_ShowCoords", BoolImportStringCaller( g_xywindow_globals_private.show_coordinates ), BoolExportStringCaller( g_xywindow_globals_private.show_coordinates ) );
 	GlobalPreferenceSystem().registerPreference( "SI_ShowOutlines", BoolImportStringCaller( g_xywindow_globals_private.show_outline ), BoolExportStringCaller( g_xywindow_globals_private.show_outline ) );
 	GlobalPreferenceSystem().registerPreference( "SI_ShowAxis", BoolImportStringCaller( g_xywindow_globals_private.show_axis ), BoolExportStringCaller( g_xywindow_globals_private.show_axis ) );
+	GlobalPreferenceSystem().registerPreference( "ShowGrid2d", BoolImportStringCaller( g_xywindow_globals_private.d_showgrid ), BoolExportStringCaller( g_xywindow_globals_private.d_showgrid ) );
+	GlobalPreferenceSystem().registerPreference( "ShowBlocks", BoolImportStringCaller( g_xywindow_globals_private.show_blocks ), BoolExportStringCaller( g_xywindow_globals_private.show_blocks ) );
 	GlobalPreferenceSystem().registerPreference( "ShowWorkzone2d", BoolImportStringCaller( g_xywindow_globals_private.show_workzone ), BoolExportStringCaller( g_xywindow_globals_private.show_workzone ) );
 
 	GlobalPreferenceSystem().registerPreference( "ColorAxisX", Colour4bImportStringCaller( g_colour_x ), Colour4bExportStringCaller( g_colour_x ) );

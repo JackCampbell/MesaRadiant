@@ -35,6 +35,10 @@ void Entity_setColour();
 void Entity_constructMenu( class QMenu* menu );
 
 void Entity_registerShortcuts();
+void Entity_constructToolbar( class QToolBar* toolbar );
+bool EntityPlace_active();
+bool EntityPlace_cancel(); // turns the placing tools off; false when none was on
+void EntityPlace_click( const class View& view, int width, int height, float x, float y );
 
 void Entity_Construct();
 void Entity_Destroy();

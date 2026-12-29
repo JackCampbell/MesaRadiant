@@ -49,6 +49,10 @@ enum
 	EXCLUDE_FUNC_GROUPS      = 0x00200000,
 	EXCLUDE_POINT_ENT        = 0x00400000,
 	EXCLUDE_SKY              = 0x00800000,
+	EXCLUDE_NODRAW           = 0x01000000,
+	EXCLUDE_INVISIBLE        = 0x02000000,
+	EXCLUDE_CUSTOM           = 0x04000000, // always active; the View > Filter > Filters... rules decide
+	EXCLUDE_GAMEVIEW         = 0x08000000, // "Game View": what the game doesn't draw (tool brushes, triggers, logic entities)
 };
 
 class Filter

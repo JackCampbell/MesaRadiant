@@ -25,6 +25,7 @@
 // Leonardo Zide (leo@lokigames.com)
 //
 
+#include "displacement.h"
 #include "mainframe.h"
 
 #include "debugging/debugging.h"
@@ -402,9 +403,16 @@ void Paths_constructPreferences( PreferencesPage& page ){
 	                      StringExportCallback( StringExportCaller( g_strEnginePath ) )
 	                    );
 }
+extern CopiedString g_studiomdlPath, g_vtexPath, g_vbspPath, g_vvisPath, g_vradPath; // brushmodule.cpp
 void Paths_constructPage( PreferenceGroup& group ){
 	PreferencesPage page( group.createPage( "Paths", "Path Settings" ) );
 	Paths_constructPreferences( page );
+	// Source tools; empty: the game's own bin/<tool>
+	page.appendPathEntry( "vbsp", g_vbspPath, false );
+	page.appendPathEntry( "vvis", g_vvisPath, false );
+	page.appendPathEntry( "vrad", g_vradPath, false );
+	page.appendPathEntry( "studiomdl", g_studiomdlPath, false );
+	page.appendPathEntry( "vtex", g_vtexPath, false );
 	for( auto& extraPath : g_strExtraResourcePaths )
 		page.appendPathEntry( "Extra Resource Path", true,
 		                      StringImportCallback( EnginePathImportCaller( extraPath ) ),
@@ -614,7 +622,8 @@ void Radiant_Shutdown(){
 
 void Exit(){
 	if ( ConfirmModified( "Exit Radiant" ) ) {
-		QCoreApplication::quit();
+		// not quit(): on macOS that is NSApp terminate, which ends the process before main() shuts the modules down
+		QCoreApplication::exit( 0 );
 	}
 }
 
@@ -858,6 +867,11 @@ LatchedInt g_Layout_viewStyle( 2, "Window Layout" );
 LatchedBool g_Layout_enableDetachableMenus( false, "Detachable Menus" );
 LatchedBool g_Layout_builtInGroupDialog( true, "Built-In Group Dialog" );
 
+// the regular layouts too when the group dialog is its own window: everything but the views in it
+bool MainFrame::FloatingGroupDialog(){
+	return CurrentStyle() == eFloating || CurrentStyle() == eSplit || !g_Layout_builtInGroupDialog.m_value;
+}
+
 
 
 void create_file_menu( QMenuBar *menubar ){
@@ -916,6 +930,9 @@ void create_edit_menu( QMenuBar *menubar ){
 	create_menu_item_with_mnemonic( menu, "&Expand Selection To Entities", "ExpandSelectionToEntities" );
 	create_menu_item_with_mnemonic( menu, "&Expand Selection To Layers", "ExpandSelectionToLayers" );
 	create_menu_item_with_mnemonic( menu, "Select Connected Entities", "SelectConnectedEntities" );
+	menu->addSeparator();
+	void Groups_constructMenu( QMenu* menu );
+	Groups_constructMenu( menu );
 
 	menu->addSeparator();
 	create_menu_item_with_mnemonic( menu, "&Shortcuts...", "Shortcuts" );
@@ -934,12 +951,10 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 		create_check_menu_item_with_mnemonic( menu, "XZ (Front) View", "ToggleFrontView" );
 		create_check_menu_item_with_mnemonic( menu, "YZ (Side) View", "ToggleSideView" );
 	}
-	if ( style != MainFrame::eRegular && style != MainFrame::eRegularLeft ) {
+	if ( ( style != MainFrame::eRegular && style != MainFrame::eRegularLeft ) || g_Layout_builtInGroupDialog.m_value ) { // a group dialog page
 		create_menu_item_with_mnemonic( menu, "Console", "ToggleConsole" );
 	}
-	if ( ( style != MainFrame::eRegular && style != MainFrame::eRegularLeft ) || g_Layout_builtInGroupDialog.m_value ) {
-		create_menu_item_with_mnemonic( menu, "Texture Browser", "ToggleTextures" );
-	}
+	create_menu_item_with_mnemonic( menu, "Texture Browser", "ToggleTextures" );
 	create_menu_item_with_mnemonic( menu, "Model Browser", "ToggleModelBrowser" );
 	create_menu_item_with_mnemonic( menu, "Entity Inspector", "ToggleEntityInspector" );
 	create_menu_item_with_mnemonic( menu, "Layers Browser", "ToggleLayersBrowser" );
@@ -954,6 +969,16 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 
 		create_menu_item_with_mnemonic( submenu, "Focus on Selected", "CameraFocusOnSelected" );
 		create_menu_item_with_mnemonic( submenu, "&Center", "CenterView" );
+		create_check_menu_item_with_mnemonic( submenu, "Animate Models", "AnimateModels" );
+		create_check_menu_item_with_mnemonic( submenu, "Game View", "FilterGameView" );
+		create_check_menu_item_with_mnemonic( submenu, "Render Skybox", "RenderSkybox" );
+		create_check_menu_item_with_mnemonic( submenu, "Render Fog", "RenderFog" );
+		create_check_menu_item_with_mnemonic( submenu, "Render Water", "RenderWater" );
+		create_check_menu_item_with_mnemonic( submenu, "Render Material", "RenderMaterials" );
+		create_check_menu_item_with_mnemonic( submenu, "Render Light", "RenderLight" );
+		create_check_menu_item_with_mnemonic( submenu, "Render Shadows", "RenderShadows" );
+		create_check_menu_item_with_mnemonic( submenu, "Show 3D Workzone (Selection Guides)", "ShowWorkzone3d" );
+		create_menu_item_with_mnemonic( submenu, "Field of View...", "CameraFieldOfView" );
 		create_menu_item_with_mnemonic( submenu, "&Up Floor", "UpFloor" );
 		create_menu_item_with_mnemonic( submenu, "&Down Floor", "DownFloor" );
 		submenu->addSeparator();
@@ -1001,6 +1026,7 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 
 		create_check_menu_item_with_mnemonic( submenu, "Show Entity &Angles", "ShowAngles" );
 		create_check_menu_item_with_mnemonic( submenu, "Show Entity &Names", "ShowNames" );
+		create_check_menu_item_with_mnemonic( submenu, "Show TargetName", "ShowTargetLabels" );
 		create_check_menu_item_with_mnemonic( submenu, "Show Light Radiuses", "ShowLightRadiuses" );
 		create_check_menu_item_with_mnemonic( submenu, "Show Entity Boxes", "ShowBboxes" );
 		create_check_menu_item_with_mnemonic( submenu, "Show Entity Connections", "ShowConnections" );
@@ -1016,7 +1042,7 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 		create_check_menu_item_with_mnemonic( submenu, "Show Window Outline", "ShowWindowOutline" );
 		create_check_menu_item_with_mnemonic( submenu, "Show Axes", "ShowAxes" );
 		create_check_menu_item_with_mnemonic( submenu, "Show 2D Workzone", "ShowWorkzone2d" );
-		create_check_menu_item_with_mnemonic( submenu, "Show 3D Workzone", "ShowWorkzone3d" );
+		create_check_menu_item_with_mnemonic( submenu, "Show 3D Workzone (Selection Guides)", "ShowWorkzone3d" );
 		create_check_menu_item_with_mnemonic( submenu, "Show Renderer Stats", "ShowStats" );
 	}
 
@@ -1042,6 +1068,7 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 		create_menu_item_with_mnemonic( submenu, "&Set XY", "RegionSetXY" );
 		create_menu_item_with_mnemonic( submenu, "Set &Brush", "RegionSetBrush" );
 		create_check_menu_item_with_mnemonic( submenu, "Set Se&lection", "RegionSetSelection" );
+		create_menu_item_with_mnemonic( submenu, "&Cordons...", "Cordons" );
 	}
 
 	//command_connect_accelerator( "CenterXYView" );
@@ -1167,6 +1194,16 @@ void create_misc_menu( QMenuBar *menubar ){
 
 	create_menu_item_with_mnemonic( menu, "Find brush...", "FindBrush" );
 	create_menu_item_with_mnemonic( menu, "Map Info...", "MapInfo" );
+	create_menu_item_with_mnemonic( menu, "Game Info (gameinfo.txt)...", makeCallbackF( DoGameInfoEditor ) );
+	create_menu_item_with_mnemonic( menu, "File S&ystem...", makeCallbackF( DoFileSystemDialog ) );
+	menu->addSeparator(); // the Tools Toolbar's windows
+	create_menu_item_with_mnemonic( menu, "&Model Properties...", "EntityModelProperties" );
+	create_menu_item_with_mnemonic( menu, "&Fog Settings...", "EntityFogSettings" );
+	create_menu_item_with_mnemonic( menu, "&Particle Browser...", "ParticleBrowser" );
+	create_menu_item_with_mnemonic( menu, "S&ound Browser...", "SoundBrowser" );
+	create_menu_item_with_mnemonic( menu, "&Character Manifest...", "CharacterManifest" );
+	create_menu_item_with_mnemonic( menu, "C&horeo Scene...", "ChoreoScene" );
+	menu->addSeparator();
 	create_menu_item_with_mnemonic( menu, "&Refresh models", "RefreshReferences" );
 	create_menu_item_with_mnemonic( menu, "Set 2D &Background image...", makeCallbackF( WXY_SetBackgroundImage ) );
 	create_menu_item_with_mnemonic( menu, "Fullscreen", "Fullscreen" );
@@ -1189,6 +1226,12 @@ void create_brush_menu( QMenuBar *menubar ){
 	menu->setTearOffEnabled( g_Layout_enableDetachableMenus.m_value );
 
 	Brush_constructMenu( menu );
+	menu->addSeparator();
+	Displacement_constructMenu( menu );
+	menu->addSeparator();
+	create_menu_item_with_mnemonic( menu, "Export Selected to MDL (SMD/QC)...", "ExportSelectedModel" );
+	menu->addSeparator();
+	create_menu_item_with_mnemonic( menu, "Ungroup (Brushes to World)", "EntityUngroup" );
 }
 
 void create_patch_menu( QMenuBar *menubar ){
@@ -1380,6 +1423,27 @@ void Manipulators_constructToolbar( QToolBar* toolbar ){
 extern CopiedString g_toolbarHiddenButtons;
 
 #include <QSvgGenerator>
+// Game View and the camera's render options
+static void create_render_toolbar( QToolBar *toolbar ){
+	toolbar_append_toggle_button( toolbar, "Game View (Ctrl+Shift+G): only what the game draws", "game_view.png", "FilterGameView" );
+	toolbar_append_toggle_button( toolbar, "Render Sky: toolsskybox faces show the map's skyname", "render_sky.png", "RenderSkybox" );
+	toolbar_append_toggle_button( toolbar, "Render Water: all water as in game", "render_water.png", "RenderWater" );
+	toolbar_append_toggle_button( toolbar, "Render Material: every moving material plays", "render_material.png", "RenderMaterials" );
+	toolbar_append_toggle_button( toolbar, "Render Light: the map's lights", "render_light.png", "RenderLight" );
+	toolbar_append_toggle_button( toolbar, "Render Shadows: the sun's (light_environment) shadows, with Render Light", "render_shadows.png", "RenderShadows" );
+	toolbar_append_toggle_button( toolbar, "Render Fog: the map's env_fog_controller", "render_fog.png", "RenderFog" );
+	toolbar_append_toggle_button( toolbar, "Animate Models: every model plays its default sequence", "animate_models.png", "AnimateModels" );
+}
+// the camera's far clip and the 2D views' depth clip
+static void create_clip_toolbar( QToolBar *toolbar ){
+	toolbar_append_toggle_button( toolbar, "Camera far clip (distance: Preferences > Camera, Ctrl+[ / Ctrl+])", "view_cubicclipping.png", "CameraFarClip" );
+	toolbar_append_button( toolbar, "Far clip plane in (Ctrl+[)", "view_cubicclip_in.png", "CubicClipZoomIn" );
+	toolbar_append_button( toolbar, "Far clip plane out (Ctrl+])", "view_cubicclip_out.png", "CubicClipZoomOut" );
+	toolbar_append_separator( toolbar );
+	toolbar_append_toggle_button( toolbar, "2D Depth Clip: only what is near the camera's depth (radius: Preferences > Orthographic)", "xy_depthclip.png", "XYDepthClip" );
+	toolbar_append_toggle_button( toolbar, "Lock Camera: the 2D views follow the camera as it moves", "xy_lockcamera.png", "XYLockCamera" );
+}
+
 void create_main_toolbar( QToolBar *toolbar,  MainFrame::EViewStyle style ){
 	QSvgGenerator dummy; // reference symbol, so that Qt5Svg.dll required dependency is explicit, also install-dlls-msys2-mingw.sh will find it
 
@@ -1423,12 +1487,10 @@ void create_main_toolbar( QToolBar *toolbar,  MainFrame::EViewStyle style ){
 
 	toolbar_append_button( toolbar, "Entities", "entities.png", "ToggleEntityInspector" );
 	// disable the console and texture button in the regular layouts
-	if ( style != MainFrame::eRegular && style != MainFrame::eRegularLeft ) {
+	if ( ( style != MainFrame::eRegular && style != MainFrame::eRegularLeft ) || g_Layout_builtInGroupDialog.m_value ) {
 		toolbar_append_button( toolbar, "Console", "console.png", "ToggleConsole" );
 	}
-	if ( ( style != MainFrame::eRegular && style != MainFrame::eRegularLeft ) || g_Layout_builtInGroupDialog.m_value ) {
-		toolbar_append_button( toolbar, "Texture Browser", "texture_browser.png", "ToggleTextures" );
-	}
+	toolbar_append_button( toolbar, "Texture Browser", "texture_browser.png", "ToggleTextures" );
 
 	// TODO: call light inspector
 	//QAction* g_view_lightinspector_button = toolbar_append_button( toolbar, "Light Inspector", "lightinspector.png", "ToggleLightInspector" );
@@ -1673,6 +1735,32 @@ void MainFrame::Create(){
 			window->addToolBar( Qt::ToolBarArea::TopToolBarArea, toolbar );
 			create_main_toolbar( toolbar, CurrentStyle() );
 		}
+		// placing (decal, overlay, entity, rope, path, drop to floor), render and clip tools, each a toolbar of its own
+		const auto addTopToolbar = [window]( const char* title, const char* name, auto&& construct ){
+			auto *toolbar = new QToolBar( title );
+			toolbar->setObjectName( name ); // required for proper state save/restore
+			window->addToolBar( Qt::ToolBarArea::TopToolBarArea, toolbar );
+			construct( toolbar );
+		};
+		addTopToolbar( "Place Toolbar", "Place_Toolbar", []( QToolBar* t ){ Entity_constructToolbar( t ); } );
+		addTopToolbar( "Render Toolbar", "Render_Toolbar", []( QToolBar* t ){ create_render_toolbar( t ); } );
+		addTopToolbar( "Clip Toolbar", "Clip_Toolbar", []( QToolBar* t ){ create_clip_toolbar( t ); } );
+		addTopToolbar( "Group Toolbar", "Group_Toolbar", []( QToolBar* t ){ void Groups_constructToolbar( QToolBar* ); Groups_constructToolbar( t ); } );
+		addTopToolbar( "Physics Toolbar", "Physics_Toolbar", []( QToolBar* t ){ // Entity > Physics on the selected props
+			toolbar_append_button( t, "Physics Drop: the selected props fall and settle", "physics_drop.png", "PhysicsDrop" );
+			toolbar_append_button( t, "Physics Throw: toward where the camera looks", "physics_throw.png", "PhysicsThrow" );
+			toolbar_append_button( t, "Physics Push: a blow where the camera looks", "physics_push.png", "PhysicsPush" );
+			toolbar_append_toggle_button( t, "Show Collision: the selected models' collision hulls (.phy), what Physics collides with", "physics_collision.png", "PhysicsShowCollision" );
+		} );
+		addTopToolbar( "Tools Toolbar", "Tools_Toolbar", []( QToolBar* t ){ // the Entity menu's editors
+			toolbar_append_button( t, "Fog Settings (the selected env_fog_controller)", "tool_fog.png", "EntityFogSettings" );
+			toolbar_append_button( t, "Model Properties (the selected entity's model)", "tool_model.png", "EntityModelProperties" );
+			toolbar_append_button( t, "Choreo Scene", "tool_choreo.png", "ChoreoScene" );
+			toolbar_append_button( t, "Character Manifest", "tool_character.png", "CharacterManifest" );
+			toolbar_append_button( t, "Particle Browser", "tool_particle.png", "ParticleBrowser" );
+			toolbar_append_button( t, "Sound Browser", "tool_sound.png", "SoundBrowser" );
+			toolbar_append_button( t, "Response Context", "tool_response.png", "EntityResponseContext" );
+		} );
 		{
 			auto *toolbar = new QToolBar( "Filter Toolbar" );
 			toolbar->setObjectName( "Filter_Toolbar" ); // required for proper state save/restore
@@ -1693,12 +1781,17 @@ void MainFrame::Create(){
 
 	g_page_entity = GroupDialog_addPage( "Entities", EntityInspector_constructWindow( GroupDialog_getWindow() ), RawStringExportCaller( "Entities" ) );
 
-	if ( FloatingGroupDialog() ) {
+	// the console: a page, but for the regular layouts with the group dialog floating (there it is under the camera)
+	if ( !FloatingGroupDialog() || ( CurrentStyle() != eRegular && CurrentStyle() != eRegularLeft ) )
 		g_page_console = GroupDialog_addPage( "Console", Console_constructWindow(), RawStringExportCaller( "Console" ) );
+	if ( FloatingGroupDialog() ) {
 		g_page_textures = GroupDialog_addPage( "Textures", TextureBrowser_constructWindow( GroupDialog_getWindow() ), TextureBrowserExportTitleCaller() );
 	}
 
 	g_page_models = GroupDialog_addPage( "Models", ModelBrowser_constructWindow( GroupDialog_getWindow() ), RawStringExportCaller( "Models" ) );
+
+	QWidget* ParticleBrowser_constructWindow( QWidget* toplevel );
+	GroupDialog_addPage( "Particles", ParticleBrowser_constructWindow( GroupDialog_getWindow() ), RawStringExportCaller( "Particles" ) );
 
 	g_page_layers = GroupDialog_addPage( "Layers", LayersBrowser_constructWindow( GroupDialog_getWindow() ), RawStringExportCaller( "Layers" ) );
 
@@ -1717,9 +1810,6 @@ void MainFrame::Create(){
 				m_hSplit->addWidget( m_vSplit2 );
 				m_hSplit->addWidget( m_vSplit );
 			}
-			// console
-			m_vSplit->addWidget( Console_constructWindow() );
-
 			// xy
 			m_pXYWnd = new XYWnd();
 			m_pXYWnd->SetViewType( XY );
@@ -1730,12 +1820,13 @@ void MainFrame::Create(){
 				GlobalCamera_setCamWnd( *m_pCamWnd );
 				CamWnd_setParent( *m_pCamWnd, window );
 				m_vSplit2->addWidget( CamWnd_getWidget( *m_pCamWnd ) );
+				// under the camera: the console with the group dialog floating, else the group dialog (added below)
+				if ( FloatingGroupDialog() )
+					m_vSplit2->addWidget( Console_constructWindow() );
 
-				// textures
-				if( g_Layout_builtInGroupDialog.m_value )
+				// textures: a group dialog page; the floating dialog's was added with the console
+				if( !FloatingGroupDialog() )
 					g_page_textures = GroupDialog_addPage( "Textures", TextureBrowser_constructWindow( GroupDialog_getWindow() ), TextureBrowserExportTitleCaller() );
-				else
-					m_vSplit2->addWidget( TextureBrowser_constructWindow( window ) );
 			}
 		}
 	}
@@ -1844,7 +1935,10 @@ void MainFrame::Create(){
 		m_vSplit2->addWidget( m_pXZWnd->GetWidget() );
 	}
 
-	if( g_Layout_builtInGroupDialog.m_value && CurrentStyle() != eFloating ){
+	if( g_Layout_builtInGroupDialog.m_value && ( CurrentStyle() == eRegular || CurrentStyle() == eRegularLeft ) ){
+		m_vSplit2->addWidget( GroupDialog_getWindow() ); // under the camera
+	}
+	else if( g_Layout_builtInGroupDialog.m_value && CurrentStyle() != eFloating ){
 		m_hSplit->addWidget( GroupDialog_getWindow() );
 		m_hSplit->setStretchFactor( 0, 2222 ); // set relative splitter sizes for eSplit (no sizes are restored)
 		m_hSplit->setStretchFactor( 1, 2222 );
@@ -1852,6 +1946,8 @@ void MainFrame::Create(){
 	}
 	else{ // floating group dialog
 		GlobalWindowObservers_connectTopLevel( GroupDialog_getWindow() ); // for layers browser icons toggle
+		if ( CurrentStyle() == eRegular || CurrentStyle() == eRegularLeft )
+			GroupDialog_show(); // its own window from the start, as in the floating layout
 	}
 
 	EntityList_constructWindow( window );
@@ -1882,11 +1978,32 @@ void MainFrame::SaveGuiState(){
 void MainFrame::RestoreGuiState(){
 	g_guiSettings.addWindow( m_window, "MainFrame/geometry", 962, 480 );
 	g_guiSettings.addMainWindow( m_window, "MainFrame/state" );
+	// a toolbar the saved layout doesn't know yet is put at the end of the full top row: give it a row of its own
+	if ( auto *tools = m_window->findChild<QToolBar*>( "Tools_Toolbar" ) ) {
+		const QByteArray name( reinterpret_cast<const char*>( QStringLiteral( "Tools_Toolbar" ).utf16() ), 26 );
+		QByteArray swapped = name; // the state stores names as big-endian UTF-16
+		for ( int i = 0; i + 1 < swapped.size(); i += 2 )
+			std::swap( swapped[i], swapped[i + 1] );
+		const QByteArray state = QSettings( "CRadiant", "CRadiant" ).value( "MainFrame/state" ).toByteArray();
+		if ( !state.contains( swapped ) && !state.contains( name ) )
+			m_window->insertToolBarBreak( tools );
+	}
 
-	if( !FloatingGroupDialog() && m_hSplit != nullptr && m_vSplit != nullptr && m_vSplit2 != nullptr ){
-		g_guiSettings.addSplitter( m_hSplit, "MainFrame/m_hSplit", { 384, 576 } );
-		g_guiSettings.addSplitter( m_vSplit, "MainFrame/m_vSplit", { 377, 20 } );
-		g_guiSettings.addSplitter( m_vSplit2, "MainFrame/m_vSplit2", { 250, 150 } );
+	if( ( CurrentStyle() == eRegular || CurrentStyle() == eRegularLeft ) && m_hSplit != nullptr && m_vSplit != nullptr && m_vSplit2 != nullptr ){
+		if ( !FloatingGroupDialog() ) {
+			// the two views, the group dialog (Entities, Console, Textures...) under the camera
+			g_guiSettings.addSplitter( m_hSplit, "MainFrame/m_hSplitViews", { 600, 600 } );
+			g_guiSettings.addSplitter( m_vSplit2, "MainFrame/m_vSplit2Group", { 550, 450 } );
+		}
+		else { // the two views, the console under the camera: their own keys, the panes differ
+			g_guiSettings.addSplitter( m_hSplit, "MainFrame/m_hSplitViews", { 600, 600 } );
+			g_guiSettings.addSplitter( m_vSplit2, "MainFrame/m_vSplit2Console", { 700, 250 } );
+		}
+	}
+	else if ( CurrentStyle() == eSplit && m_hSplit != nullptr && m_vSplit != nullptr && m_vSplit2 != nullptr ) { // the 4 views
+		g_guiSettings.addSplitter( m_hSplit, "MainFrame/m_hSplitQuad", { 500, 500, 360 } ); // third: a built-in group dialog
+		g_guiSettings.addSplitter( m_vSplit, "MainFrame/m_vSplitQuad", { 400, 400 } );
+		g_guiSettings.addSplitter( m_vSplit2, "MainFrame/m_vSplit2Quad", { 400, 400 } );
 	}
 }
 

@@ -39,6 +39,8 @@
 #include "pivot.h"
 
 #include "targetable.h"
+#include "door.h"
+#include "keyhandles.h"
 #include "origin.h"
 #include "angles.h"
 #include "scale.h"
@@ -53,6 +55,13 @@
 #include "modelskinkey.h"
 
 #include "modelskin.h"
+#include "qerplugin.h"
+#include "nameable.h"
+#include "ifilesystem.h"
+#include "mapfile.h"
+#include "os/file.h"
+#include "os/path.h"
+#include <filesystem>
 class RemapKeysObserver : public Entity::Observer, public ModelSkin
 {
 	class RemapKey
@@ -153,14 +162,79 @@ class MiscModel :
 	NameKeys m_nameKeys;
 	RenderablePivot m_renderOrigin;
 	RenderableNamedEntity m_renderName;
+	DoorSwing m_door{ m_entity.getClassName() };
 
 	Callback<void()> m_transformChanged;
 	Callback<void()> m_evaluateTransform;
 
+	// func_instance: "file" names a map, relative to the map holding the entity
+	std::string m_hostFile; // that map, absolute; empty while not in the scene
+	std::vector<std::string> m_hostFiles; // the maps it is inside, outermost first: an instance of one of them isn't loaded
+	std::string m_instanceFile; // the key value
+	void instanceFileChanged( const char* value ){
+		m_instanceFile = value;
+		m_model.modelChanged( resolveInstance().c_str() );
+	}
+	typedef MemberCaller<MiscModel, void(const char*), &MiscModel::instanceFileChanged> InstanceFileChangedCaller;
+	// vbsp looks next to the referencing map, then up its folders; ".vmf" is added, a leading '/' ignored
+	std::string resolveInstance() const {
+		if ( m_instanceFile.empty() || m_hostFiles.size() > 8 )
+			return {};
+		// a map not saved yet: from the game's mapsrc/, where the instances are picked
+		const std::string host = !m_hostFile.empty() ? m_hostFile
+		                       : std::string( GlobalRadiant().getEnginePath() ) + GlobalRadiant().getGameName() + "/mapsrc/unnamed.vmf";
+		std::string name = m_instanceFile;
+		std::replace( name.begin(), name.end(), '\\', '/' );
+		while ( !name.empty() && name.front() == '/' )
+			name.erase( 0, 1 );
+		if ( std::filesystem::path( name ).extension() != ".vmf" )
+			name += ".vmf";
+		for ( std::filesystem::path dir = std::filesystem::path( host ).parent_path(); ; dir = dir.parent_path() ) {
+			const std::string file = ( dir / name ).lexically_normal().string();
+			if ( file_exists( file.c_str() ) ) {
+				if ( std::ranges::find( m_hostFiles, file ) != m_hostFiles.end() ) {
+					globalWarningStream() << "func_instance: " << file.c_str() << " is an instance of itself, not shown\n";
+					return {};
+				}
+				return file;
+			}
+			if ( dir == dir.parent_path() )
+				break;
+		}
+		// then gameinfo.txt's InstancePath, as Hammer and vbsp do
+		if ( const char* root = GlobalRadiant().getGameDescriptionKeyValue( "gameinfo_instancepath" ); !string_empty( root ) ) {
+			const std::string file = ( std::filesystem::path( root ) / name ).lexically_normal().string();
+			if ( file_exists( file.c_str() ) && std::ranges::find( m_hostFiles, file ) == m_hostFiles.end() )
+				return file;
+		}
+		globalWarningStream() << "func_instance: " << m_instanceFile.c_str() << " not found from " << m_hostFile.c_str() << '\n';
+		return {};
+	}
+	// the files of the maps along the path: the scene's (the map being edited) and those loaded as instances
+	void findHostFiles( const scene::Path& path ){
+		m_hostFiles.clear();
+		for ( auto i = path.begin(); i != path.end(); ++i ) {
+			scene::Node& node = *i;
+			if ( !node.isRoot() || !NodeTypeCast<MapFile>::cast( node ) )
+				continue;
+			if ( i == path.begin() ) {
+				m_hostFiles.push_back( GlobalRadiant().getMapName() );
+			}
+			else if ( Nameable* nameable = NodeTypeCast<Nameable>::cast( node ) ) {
+				const char* name = nameable->name();
+				m_hostFiles.push_back( path_is_absolute( name ) ? name : std::string( GlobalFileSystem().findFile( name ) ) + name );
+			}
+		}
+		m_hostFile = m_hostFiles.empty() ? std::string() : m_hostFiles.back();
+	}
+
 	void construct(){
 		m_keyObservers.insert( "classname", ClassnameFilter::ClassnameChangedCaller( m_filter ) );
 		m_keyObservers.insert( Static<KeyIsName>::instance().m_nameKey, NamedEntity::IdentifierChangedCaller( m_named ) );
-		m_keyObservers.insert( m_entity.getEntityClass().miscmodel_key(), SingletonModel::ModelChangedCaller( m_model ) );
+		if ( m_entity.getEntityClass().instance )
+			m_keyObservers.insert( m_entity.getEntityClass().miscmodel_key(), InstanceFileChangedCaller( *this ) );
+		else
+			m_keyObservers.insert( m_entity.getEntityClass().miscmodel_key(), SingletonModel::ModelChangedCaller( m_model ) );
 		m_keyObservers.insert( "origin", OriginKey::OriginChangedCaller( m_originKey ) );
 		m_keyObservers.insert( "angle", m_anglesKey.getAngleChangedCallback() );
 		m_keyObservers.insert( "angles", m_anglesKey.getAnglesChangedCallback() );
@@ -243,6 +317,8 @@ public:
 	InstanceCounter m_instanceCounter;
 	void instanceAttach( const scene::Path& path ){
 		if ( ++m_instanceCounter.m_count == 1 ) {
+			if ( m_entity.getEntityClass().instance )
+				findHostFiles( path );
 			m_filter.instanceAttach();
 			m_entity.instanceAttach( path_find_mapfile( path.begin(), path.end() ) );
 			m_entity.attach( m_keyObservers );
@@ -301,12 +377,30 @@ public:
 		}
 		renderer.SetState( m_entity.getEntityClass().m_state_wire, Renderer::eWireframeOnly );
 		if ( m_renderName.excluded_not()
-		  && ( selected || ( g_showNames && ( volume.fill() || aabb_fits_view( AABB( Vector3( 0, 0, 0 ), Vector3( 32, 32, 32 ) ), volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) ) ) ) {
+		  && ( selected || ( entity_namesShown() && ( volume.fill() || aabb_fits_view( AABB( Vector3( 0, 0, 0 ), Vector3( 32, 32, 32 ) ), volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) ) ) ) {
 			m_renderName.render( renderer, volume, localToWorld, selected );
 		}
 	}
 	void renderWireframe( Renderer& renderer, const VolumeTest& volume, const Matrix4& localToWorld, bool selected ) const {
 		renderSolid( renderer, volume, localToWorld, selected );
+	}
+	void renderDoor( Renderer& renderer, const Matrix4& localToWorld, const scene::Instance& instance, int dragged ) const {
+		extern bool g_entityGameView;
+		if ( m_door.enabled() && !g_entityGameView )
+			m_door.render( renderer, m_entity, localToWorld, Instance_modelBounds( instance ), dragged );
+	}
+	// prop_door_rotating's swing ends, in the world: vertex mode handles setting its `distance`
+	std::vector<Vector3> doorHandles( const scene::Instance& instance, const Matrix4& localToWorld ) const {
+		std::vector<Vector3> points = m_door.handles( m_entity, Instance_modelBounds( instance ) );
+		for ( Vector3& point : points )
+			point = matrix4_transformed_point( localToWorld, point );
+		return points;
+	}
+	int doorDistance( const scene::Instance& instance, const Matrix4& localToWorld, const Vector3& world ) const {
+		return DoorSwing::distanceTo( m_entity, Instance_modelBounds( instance ), matrix4_transformed_point( matrix4_affine_inverse( localToWorld ), world ) );
+	}
+	void writeDoorDistance( int distance ){
+		m_entity.setKeyValue( "distance", StringStream<16>( distance ) );
 	}
 
 	void translate( const Vector3& translation ){
@@ -368,7 +462,8 @@ public:
 	typedef MemberCaller<MiscModel, void(), &MiscModel::transformChanged> TransformChangedCaller;
 };
 
-class MiscModelInstance : public TargetableInstance, public TransformModifier, public Renderable
+class MiscModelInstance : public TargetableInstance, public TransformModifier, public Renderable,
+	public ComponentSelectionTestable, public ComponentEditable
 {
 	class TypeCasts
 	{
@@ -378,6 +473,8 @@ class MiscModelInstance : public TargetableInstance, public TransformModifier, p
 			m_casts = TargetableInstance::StaticTypeCasts::instance().get();
 			InstanceStaticCast<MiscModelInstance, Renderable>::install( m_casts );
 			InstanceStaticCast<MiscModelInstance, Transformable>::install( m_casts );
+			InstanceStaticCast<MiscModelInstance, ComponentSelectionTestable>::install( m_casts );
+			InstanceStaticCast<MiscModelInstance, ComponentEditable>::install( m_casts );
 			InstanceIdentityCast<MiscModelInstance>::install( m_casts );
 		}
 		InstanceTypeCastTable& get(){
@@ -386,10 +483,53 @@ class MiscModelInstance : public TargetableInstance, public TransformModifier, p
 	};
 
 	MiscModel& m_contained;
+	KeyHandles m_handles{ SelectedChangedComponentCaller( *this ) }; // prop_door_rotating's swing ends
+	std::vector<Vector3> handlePoints() const {
+		return m_contained.doorHandles( *this, Instance::localToWorld() );
+	}
+	int draggedDistance() const { // while a handle is dragged, the distance it gives
+		if ( !m_handles.editing() )
+			return 0;
+		const std::vector<Vector3> points = handlePoints();
+		const std::vector<Vector3>& moved = m_handles.shown( points );
+		for ( std::size_t i = 0; i < points.size() && i < moved.size(); ++i )
+			if ( moved[i] != points[i] )
+				return m_contained.doorDistance( *this, Instance::localToWorld(), moved[i] );
+		return 0;
+	}
 public:
 	typedef LazyStatic<TypeCasts> StaticTypeCasts;
 
 	STRING_CONSTANT( Name, "MiscModelInstance" );
+
+	void selectedChangedComponent( const Selectable& selectable ){
+		GlobalSelectionSystem().getObserver( SelectionSystem::eComponent )( selectable );
+		GlobalSelectionSystem().onComponentSelection( *this, selectable );
+	}
+	typedef MemberCaller<MiscModelInstance, void(const Selectable&), &MiscModelInstance::selectedChangedComponent> SelectedChangedComponentCaller;
+
+	bool isSelectedComponents() const override {
+		return m_handles.isSelected();
+	}
+	void setSelectedComponents( bool select, SelectionSystem::EComponentMode mode ) override {
+		m_handles.setSelected( select, mode );
+	}
+	void testSelectComponents( Selector& selector, SelectionTest& test, SelectionSystem::EComponentMode mode ) override {
+		m_handles.testSelect( selector, test, mode, handlePoints() );
+	}
+	void gatherComponentsHighlight( std::vector<std::vector<Vector3>>& polygons, SelectionIntersection& intersection, SelectionTest& test, SelectionSystem::EComponentMode mode ) const override {
+		m_handles.gatherHighlight( polygons, intersection, test, mode, handlePoints() );
+	}
+	const AABB& getSelectedComponentsBounds() const override {
+		return m_handles.selectedBounds( handlePoints() );
+	}
+	void gatherSelectedComponents( const Vector3Callback& callback ) const override {
+		m_handles.gatherSelected( callback, handlePoints() );
+	}
+	void renderComponents( Renderer& renderer, const VolumeTest& volume ) const override {
+		const std::vector<Vector3> points = handlePoints();
+		m_handles.render( renderer, m_handles.shown( points ) );
+	}
 
 	MiscModelInstance( const scene::Path& path, scene::Instance* parent, MiscModel& miscmodel ) :
 		TargetableInstance( path, parent, this, StaticTypeCasts::instance().get(), miscmodel.getEntity(), *this ),
@@ -404,9 +544,13 @@ public:
 	}
 	void renderSolid( Renderer& renderer, const VolumeTest& volume ) const override {
 		m_contained.renderSolid( renderer, volume, Instance::localToWorld(), getSelectable().isSelected() );
+		if ( getSelectable().isSelected() )
+			m_contained.renderDoor( renderer, Instance::localToWorld(), *this, draggedDistance() );
 	}
 	void renderWireframe( Renderer& renderer, const VolumeTest& volume ) const override {
 		m_contained.renderWireframe( renderer, volume, Instance::localToWorld(), getSelectable().isSelected() );
+		if ( getSelectable().isSelected() )
+			m_contained.renderDoor( renderer, Instance::localToWorld(), *this, draggedDistance() );
 	}
 	void evaluateTransform(){
 		if ( getType() == TRANSFORM_PRIMITIVE ) {
@@ -417,12 +561,19 @@ public:
 			if( getScale() != c_scale_identity ){
 				m_contained.scale( getScale() );
 			}
+			m_handles.revert();
 		}
+		else // vertex mode: a door handle
+			m_handles.edit( calculateTransform(), handlePoints() );
 	}
 	void applyTransform(){
 		m_contained.revertTransform();
 		evaluateTransform();
+		const int distance = draggedDistance();
 		m_contained.freezeTransform();
+		std::vector<Vector3> edited;
+		if ( m_handles.takeEdit( edited ) && distance != 0 )
+			m_contained.writeDoorDistance( distance );
 	}
 	typedef MemberCaller<MiscModelInstance, void(), &MiscModelInstance::applyTransform> ApplyTransformCaller;
 };

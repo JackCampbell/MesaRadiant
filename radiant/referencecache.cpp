@@ -20,6 +20,7 @@
  */
 
 #include "referencecache.h"
+#include <optional>
 
 #include "debugging/debugging.h"
 
@@ -179,8 +180,11 @@ ModelLoader* ModelLoader_forType( const char* type ){
 	return 0;
 }
 
+bool g_modelLoadQuiet = false; // the class picker's stills load models one after another: no "Loading Model" popup each
 NodeSmartReference ModelResource_load( ModelLoader* loader, const char* name ){
-	ScopeDisableScreenUpdates disableScreenUpdates( path_get_filename_start( name ), "Loading Model" );
+	std::optional<ScopeDisableScreenUpdates> disableScreenUpdates;
+	if ( !g_modelLoadQuiet )
+		disableScreenUpdates.emplace( path_get_filename_start( name ), "Loading Model" );
 
 	NodeSmartReference model( g_nullModel );
 

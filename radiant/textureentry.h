@@ -143,3 +143,21 @@ public:
 };
 
 typedef Static< EntryCompletion<ShaderList> > GlobalShaderEntryCompletion;
+
+/* all shader names without the texture prefix: Source material keys leave out "materials/" */
+class MaterialNameList
+{
+public:
+	void forEach( const ShaderNameCallback& callback ) const {
+		const char* prefix = GlobalTexturePrefix_get();
+		GlobalShaderSystem().foreachShaderName( makeCallback( [&]( const char* name ){
+			if ( shader_equal_prefix( name, prefix ) )
+				callback( name + strlen( prefix ) );
+		} ) );
+	}
+	void connect( const SignalHandler& update ) const {
+		TextureBrowser_addShadersRealiseCallback( update );
+	}
+};
+
+typedef Static< EntryCompletion<MaterialNameList> > GlobalMaterialEntryCompletion;

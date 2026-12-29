@@ -20,6 +20,7 @@
  */
 
 #include "tools.h"
+#include "entity.h"
 
 #include "iscenegraph.h"
 #include "iselection.h"
@@ -139,6 +140,7 @@ void SelectVertexMode(){
 		if ( !g_currentToolModeSupportsComponentEditing ) {
 			g_defaultToolMode();
 		}
+		EntityPlace_cancel(); // clicks drag the handles, not place more overlays/decals/entities
 
 		GlobalSelectionSystem().SetMode( SelectionSystem::eComponent );
 		GlobalSelectionSystem().SetComponentMode( SelectionSystem::eVertex );

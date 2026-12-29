@@ -45,6 +45,9 @@ public:
 	bool filter( const Entity& entity ){
 		return m_invert ^ m_filter.filter( entity );
 	}
+	const EntityFilter* wrapped() const {
+		return &m_filter;
+	}
 };
 
 
@@ -56,6 +59,6 @@ void add_entity_filter( EntityFilter& filter, int mask, bool invert ){
 	GlobalFilterSystem().addFilter( g_entityFilters.back(), mask );
 }
 
-bool entity_filtered( Entity& entity ){
-	return std::ranges::any_of( g_entityFilters, [&entity]( EntityFilterWrapper& f ){ return f.active() && f.filter( entity ); } );
+bool entity_filtered( Entity& entity, const EntityFilter* except ){
+	return std::ranges::any_of( g_entityFilters, [&]( EntityFilterWrapper& f ){ return f.active() && f.wrapped() != except && f.filter( entity ); } );
 }

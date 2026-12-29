@@ -22,6 +22,8 @@
 #pragma once
 
 #include <format>
+#include <functional>
+class Renderer;
 #include <sstream>
 
 #include "generic/constant.h"
@@ -56,7 +58,10 @@ public:
 		setSeperator();
 	}
 	EntityOutput( Entity& entity, const char* key, const char* value ) : m_entity( entity ), m_name( key ) {
-		setSeperator();
+		// a map may use either separator regardless of the game setting (newer Hammer writes ESC); keep what it has
+		m_separator = strchr( value, '\x1b' ) ? '\x1b' : strchr( value, ',' ) ? ',' : 0;
+		if ( !m_separator )
+			setSeperator();
 		std::stringstream stream(value);
 		std::string segment;
 		std::vector<std::string> segments;
@@ -164,6 +169,7 @@ public:
 	virtual EntityOutput* addOutput( const char* key, const char* value ) = 0;
 	virtual void removeOutput( EntityOutput* output ) = 0;
 	virtual void forEachOutput( OutputVisitor& visitor ) = 0;
+	virtual void saveOutputs(){} // before changing an output in place: lets Undo bring the old ones back
 };
 
 class EntityCopyingVisitor : public Entity::Visitor
@@ -222,12 +228,20 @@ public:
 	virtual void setCounter( Counter* counter ) = 0;
 
 	virtual void connectEntities( const scene::Path& e1, const scene::Path& e2, int index ) = 0;
+	virtual void setClassFilter( bool ( *match )( const char* classname ) ) = 0; // hides entities it matches
+	virtual bool effectsPlaying() const { return false; } // an entity effect (env_steam, env_beam) was drawn moving lately
+	// Source particle systems (particles/*.pcf): their names, and one drawn at the origin as it is `time` seconds in
+	virtual void forEachParticleSystem( const std::function<void( const char* name )>& visit ) const {}
+	// mins/maxs grow to hold the sprites drawn
+	virtual void renderParticleSystem( Renderer& renderer, const char* name, const Vector3& viewer, float time, Vector3& mins, Vector3& maxs ) const {}
 
 	virtual void setLightColorize( bool lightColorize ) = 0;
 	virtual void setLightRadii( bool lightRadii ) = 0;
 	virtual bool getLightRadii() = 0;
 	virtual void setShowNames( bool showNames ) = 0;
 	virtual bool getShowNames() = 0;
+	virtual void setShowTargetLabels( bool show ) = 0;
+	virtual bool getShowTargetLabels() = 0;
 	virtual void setShowBboxes( bool showBboxes ) = 0;
 	virtual bool getShowBboxes() = 0;
 	virtual void setShowConnections( bool showConnections ) = 0;

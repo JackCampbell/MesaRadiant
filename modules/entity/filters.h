@@ -34,7 +34,8 @@ public:
 	virtual bool filter( const Entity& entity ) const = 0;
 };
 
-bool entity_filtered( Entity& entity );
+bool entity_filtered( Entity& entity, const EntityFilter* except = nullptr );
+bool entity_filteredBesidesGameView( Entity& entity ); // hidden by a filter other than Game View
 void add_entity_filter( EntityFilter& filter, int mask, bool invert = false );
 
 class ClassnameFilter : public Filterable

@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include <string>
+
 /// \file
 /// \brief The undo-system interface. Uses the 'memento' pattern.
 
@@ -92,12 +94,12 @@ inline UndoSystem& GlobalUndoSystem(){
 
 class UndoableCommand
 {
-	const char* m_command;
+	std::string m_command;	// a copy: callers pass temporaries (StringStream)
 public:
 	UndoableCommand( const char* command ) : m_command( command ){
 		GlobalUndoSystem().start();
 	}
 	~UndoableCommand(){
-		GlobalUndoSystem().finish( m_command );
+		GlobalUndoSystem().finish( m_command.c_str() );
 	}
 };

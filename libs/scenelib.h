@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <string>
 
 #include "math/aabb.h"
 #include "transformlib.h"
@@ -177,6 +178,7 @@ private:
 public:
 	bool m_isRoot;
 	Layer *m_layer; // nullptr for group entity node; they are not finely manageable and affect children visibility
+	std::string m_mapFormatData; // map file data of the node the editor doesn't use, written back (VMF editor{} etc); kept by clones
 
 	bool isRoot() const {
 		return m_isRoot;
@@ -598,7 +600,17 @@ class Instance
 	}
 	void evaluateChildBounds() const {
 		if ( m_childBoundsChanged ) {
-			ASSERT_MESSAGE( !m_childBoundsMutex, "re-entering bounds evaluation" );
+			// re-entered (seen once on a large map with many func_instances): keep the bounds being built rather than
+			// assert on every draw; the assert's console flood overflowed Qt's text layout and crashed the editor
+			// the cause was traverse_subgraph walking past its subgraph (fixed in scenegraph.cpp); kept as a guard
+			if ( m_childBoundsMutex ) {
+				static bool warned = false;
+				if ( !warned ) {
+					warned = true;
+					globalWarningStream() << "re-entering bounds evaluation, skipped\n";
+				}
+				return;
+			}
 			m_childBoundsMutex = true;
 
 			m_childBounds = AABB();
@@ -611,7 +623,17 @@ class Instance
 	}
 	void evaluateBounds() const {
 		if ( m_boundsChanged ) {
-			ASSERT_MESSAGE( !m_boundsMutex, "re-entering bounds evaluation" );
+			// re-entered (seen once on a large map with many func_instances): keep the bounds being built rather than
+			// assert on every draw; the assert's console flood overflowed Qt's text layout and crashed the editor
+			// the cause was traverse_subgraph walking past its subgraph (fixed in scenegraph.cpp); kept as a guard
+			if ( m_boundsMutex ) {
+				static bool warned = false;
+				if ( !warned ) {
+					warned = true;
+					globalWarningStream() << "re-entering bounds evaluation, skipped\n";
+				}
+				return;
+			}
 			m_boundsMutex = true;
 
 			m_bounds = childBounds();

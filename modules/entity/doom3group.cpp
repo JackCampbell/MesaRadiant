@@ -365,7 +365,7 @@ public:
 		}
 
 		if ( m_renderName.excluded_not()
-		  && ( selected || childSelected || ( g_showNames && ( volume.fill() || aabb_fits_view( childBounds, volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) ) ) ) {
+		  && ( selected || childSelected || ( entity_namesShown() && ( volume.fill() || aabb_fits_view( childBounds, volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) ) ) ) {
 			// draw models as usual
 			if ( isModel() ) {
 				m_renderName.render( renderer, volume, localToWorld, selected, childSelected );

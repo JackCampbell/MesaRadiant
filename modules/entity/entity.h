@@ -40,6 +40,10 @@ void Entity_Construct( EGameType gameType = eGameTypeQuake3 );
 void Entity_Destroy();
 
 extern bool g_showNames;
+extern bool g_showTargetLabels; // View > Show > Show TargetName: 2D labels of the targetnames
+inline bool entity_namesShown(){
+	return g_showNames || g_showTargetLabels;
+}
 extern bool g_showBboxes;
 extern bool g_showConnections;
 extern int g_showNamesDist;

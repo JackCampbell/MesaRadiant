@@ -25,6 +25,7 @@
 #include "string/stringfwd.h"
 #include "generic/callback.h"
 #include "math/vectorfwd.h"
+#include "math/plane.h"
 
 enum class EBrushPrefab
 {
@@ -74,9 +75,17 @@ void Scene_BrushFindReplaceShader_Selected( scene::Graph& graph, const char* fin
 void Scene_BrushFindReplaceShader_Component_Selected( scene::Graph& graph, const char* find, const char* replace );
 void Scene_BrushSelectByShader( scene::Graph& graph, const char* name );
 void Scene_BrushSelectByShader_Component( scene::Graph& graph, const char* name );
+// VMF side ids, as info_overlay / env_cubemap "sides" lists them
+int Scene_nextFaceId();
+void Scene_SelectFacesById( const char* ids );
+CopiedString Scene_SelectedFaceIds(); // gives selected faces without an id a new one
 void Scene_BrushFacesSelectByShader( scene::Graph& graph, const char* name );
 
 void Scene_BrushProjectTexture_Selected( scene::Graph& graph, const texdef_t& texdef, const Vector3* direction );
+// each selected face along its own normal (Hammer's Align to Face): the texture lies flat on it, not skewed
+void Scene_BrushProjectTextureFace_Selected( scene::Graph& graph, const texdef_t& texdef, bool components );
+// Valve220: the selected faces' texture axes as the VMF writes them, uaxis "[x y z shift] scale" and vaxis
+void Scene_BrushSetUVMatrix_Selected( scene::Graph& graph, const float u[5], const float v[5], bool components );
 void Scene_BrushProjectTexture_Component_Selected( scene::Graph& graph, const texdef_t& texdef, const Vector3* direction );
 void Scene_BrushProjectTexture_Selected( scene::Graph& graph, const TextureProjection& projection, const Vector3& normal );
 void Scene_BrushProjectTexture_Component_Selected( scene::Graph& graph, const TextureProjection& projection, const Vector3& normal );
@@ -88,6 +97,7 @@ void Scene_BrushFitTextureHotspot_Selected( scene::Graph& graph, bool altGroup )
 void Scene_BrushFitTextureHotspot_Component_Selected( scene::Graph& graph, bool altGroup );
 
 void Brush_constructMenu( class QMenu* menu );
+bool Scene_raycastBrushes( const Vector3& origin, const Vector3& dir, Vector3& hit, Plane3& plane, class Face** hitFace );
 
 extern Callback<void()> g_texture_lock_status_changed;
 

@@ -26,6 +26,7 @@
 
 const QKeySequence& GlobalShortcuts_insert( const char* name, const QKeySequence& accelerator = {} );
 void GlobalShortcuts_register( const char* name, int type ); // 1 = command, 2 = toggle
+void GlobalShortcuts_setKey( const char* name, const QKeySequence* key ); // null: the built-in key; the caller reconnects it
 void GlobalShortcuts_reportUnregistered();
 
 void GlobalCommands_insert( const char* name, const Callback<void()>& callback, const QKeySequence& accelerator = {} );

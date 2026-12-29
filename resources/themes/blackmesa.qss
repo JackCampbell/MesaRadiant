@@ -1,0 +1,281 @@
+/* -----------------------------------------------------------------------------
+
+      ABOUT: Black Mesa Qt Style Sheet for MesaRadiant (palette of blackmesagame.com).
+
+       FILE: blackmesa.qss
+    VERSION: 2.0
+       DATE: 10 Oct 2025
+
+----------------------------------------------------------------------------- */
+
+/* ---- QMenu ---- */
+
+QMenu::separator {
+	background: rgb( 54, 65, 83 );
+	margin: 3px 7px 3px 5px; /* order is: top, right, bottom, left */
+
+	height: 1px;
+}
+
+/* ---- QToolTip ---- */
+
+QToolTip {
+	color: rgb( 255, 255, 255 );
+	background: rgb( 20, 20, 20 );
+	margin: 0px;
+	border: 1px solid rgb( 227, 114, 38 );
+	border-radius: 0px;
+	padding: 0px; /* independent values not working */
+
+ /* font-style: italic; */
+}
+
+/* ---- QScrollBar ---- */
+
+QScrollBar:vertical {
+	background: rgb( 16, 16, 16 );
+	margin: 0px;
+	border: none;
+	border-radius: 0px;
+	padding: 0px; /* space around handle, requires more width */
+
+	width: 7px;
+}
+
+QScrollBar::handle:vertical {
+	background: rgb( 54, 65, 83 );
+	border: 1px solid rgb( 74, 85, 101 );
+
+	min-height: 20px;
+}
+
+QScrollBar::add-line:vertical { /* not visible */
+	background: none;
+	border: none;
+
+	height: 0px;
+
+	subcontrol-origin: margin;
+	subcontrol-position: bottom;
+}
+
+QScrollBar::sub-line:vertical { /* not visible */
+	background: none;
+	border: none;
+
+	height: 0px;
+
+	subcontrol-origin: margin;
+	subcontrol-position: top;
+}
+
+QScrollBar:horizontal {
+	background: rgb( 16, 16, 16 );
+	margin: 0px;
+	border: none;
+	border-radius: 0px;
+	padding: 0px; /* space around handle, requires more height */
+
+	height: 7px;
+}
+
+QScrollBar::handle:horizontal {
+	background: rgb( 54, 65, 83 );
+	border: 1px solid rgb( 74, 85, 101 );
+
+	min-width: 20px;
+}
+
+QScrollBar::add-line:horizontal { /* not visible */
+	background: none;
+	border: none;
+
+	width: 0px;
+
+	subcontrol-origin: margin;
+	subcontrol-position: right;
+}
+
+QScrollBar::sub-line:horizontal { /* not visible */
+	background: none;
+	border: none;
+
+	width: 0px;
+
+	subcontrol-origin: margin;
+	subcontrol-position: left;
+}
+
+QScrollBar::handle:hover {
+	background: rgb( 227, 114, 38 ); /* accent orange */
+	border-color: rgb( 255, 160, 90 ); /* light orange */
+}
+
+/* ---- QToolBar + QToolButton ---- */
+
+QToolBar:horizontal {
+	background: rgb( 10, 10, 10 ); /* darker than Window ( 45, 45, 45 ) */
+	margin: 0px;
+	border: 1px solid transparent;
+	border-top-color: rgb( 31, 68, 114 );
+	border-bottom-color: rgb( 31, 68, 114 );
+	border-radius: 0px;
+	padding: 3px; /* air around content, only single value works */
+
+	spacing: 0px; /* space between butons */
+}
+
+QToolBar:left {
+	background: rgb( 10, 10, 10 );
+	margin: 0px;
+	border: 1px solid transparent;
+	border-right-color: rgb( 31, 68, 114 );
+	border-radius: 0px;
+	padding: 3px;
+
+	spacing: 0px;
+}
+
+QToolBar:right {
+	background: rgb( 10, 10, 10 );
+	margin: 0px;
+	border: 1px solid transparent;
+	border-left-color: rgb( 31, 68, 114 );
+	border-radius: 0px;
+	padding: 3px;
+
+	spacing: 0px;
+}
+
+QToolBar::separator:horizontal {
+	background: transparent;
+	width: 8px;
+}
+
+QToolBar::separator:vertical {
+	background: transparent;
+	height: 8px;
+}
+
+QToolBar QToolButton {
+	background: rgb( 23, 23, 23 ); /* brighter than Window ( 45, 45, 45 ) */
+	margin: 0px;
+	border: 1px solid transparent;
+	border-radius: 0px;
+	padding: 1px; /* add a bit of air around icons */
+}
+
+QToolBar QToolButton:hover {
+	background: rgb( 40, 40, 40 ); /* button BKGR +30 */
+	border-color: rgb( 227, 114, 38 ); /* button BKGR +90 */
+}
+
+QToolBar QToolButton:pressed {
+	background: rgba( 227, 114, 38, 55% ); /* same as ON */
+	border-color: rgba( 255, 160, 90, 85% ); /* same as ON */
+}
+
+QToolBar QToolButton:on {
+	background: rgba( 227, 114, 38, 55% ); /* Blue */
+	border-color: rgba( 255, 160, 90, 85% ); /* light-Blue */
+}
+
+QToolBar QToolButton:on:hover {
+	background: rgba( 227, 114, 38, 80% ); /* Blue */
+	border-color: rgb( 255, 160, 90 ); /* light-Blue */
+}
+
+QToolBar QToolButton:on:pressed {
+	background: rgb( 23, 23, 23 ); /* like normal button */
+	border-color: transparent;
+}
+
+/* ---- QToolBar + QToolButton (TexBro & ModelBro) ---- */
+
+QSplitter QToolBar:horizontal {
+	border-color: transparent; /* make the borders invisible */
+	padding: 1px; /* space around content (less than main ToolBar) */
+
+	spacing: 1px; /* separate buttons */
+}
+
+QSplitter QToolBar:horizontal QToolButton {
+	background: transparent; /* make BKGR invisible */
+	padding: 0px; /* space around icon (less than main ToolBar) */
+}
+
+/* ---- QToolButton (generic, not in Toolbars) ---- */
+
+QToolButton {
+	margin: 0px;
+	padding: 0px; /* add a bit of air around icons */
+
+ /* width: 16px;
+	height: 16px; */
+}
+
+QToolButton:hover {
+	background: rgb( 40, 40, 40 );
+}
+
+QToolButton:pressed {
+	background: rgb( 18, 18, 18 );
+}
+
+QToolButton:on {
+	background: rgb( 140, 64, 18 ); /* dark orange */
+}
+
+QToolButton:on:hover {
+	background: rgb( 170, 80, 24 ); /* dark orange */
+}
+
+QToolButton:on:pressed {
+	background: rgb( 18, 18, 18 ); /* same as pressed */
+}
+
+QToolButton:disabled {
+	background: rgb( 14, 14, 14 );
+}
+
+/* ---- QPushButton ---- */
+
+QPushButton:hover {
+	background: rgb( 40, 40, 40 );
+}
+
+/* ---- QCheckBox ---- */
+
+QCheckBox:hover {
+	color: rgb( 227, 177, 44 );
+}
+
+
+/* ---- Black Mesa accents ---- */
+
+QMenuBar { background: rgb( 10, 10, 10 ); border-bottom: 1px solid rgb( 31, 68, 114 ); }
+QMenuBar::item:selected, QMenu::item:selected { background: rgb( 227, 114, 38 ); color: rgb( 10, 10, 10 ); }
+
+QTabBar::tab { background: rgb( 16, 16, 16 ); color: rgb( 153, 161, 175 ); border: 1px solid rgb( 30, 41, 57 ); padding: 3px 10px; }
+QTabBar::tab:selected { background: rgb( 23, 23, 23 ); color: rgb( 255, 255, 255 ); border-bottom: 2px solid rgb( 227, 114, 38 ); }
+QTabBar::tab:hover { color: rgb( 227, 177, 44 ); }
+
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { border: 1px solid rgb( 54, 65, 83 ); }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 1px solid rgb( 227, 114, 38 ); }
+
+QHeaderView::section { background: rgb( 16, 16, 16 ); color: rgb( 227, 177, 44 ); border: none; border-right: 1px solid rgb( 30, 41, 57 ); border-bottom: 1px solid rgb( 31, 68, 114 ); padding: 2px 6px; }
+
+QGroupBox { border: 1px solid rgb( 31, 68, 114 ); margin-top: 8px; }
+QGroupBox::title { color: rgb( 227, 177, 44 ); subcontrol-origin: margin; left: 8px; padding: 0px 3px; }
+
+QStatusBar { background: rgb( 10, 10, 10 ); border-top: 1px solid rgb( 31, 68, 114 ); color: rgb( 153, 161, 175 ); }
+
+QPushButton { background: rgb( 23, 23, 23 ); border: 1px solid rgb( 54, 65, 83 ); padding: 3px 10px; }
+QPushButton:hover { border-color: rgb( 227, 114, 38 ); }
+QPushButton:pressed, QPushButton:checked { background: rgba( 227, 114, 38, 55% ); }
+QPushButton:default { border-color: rgb( 227, 114, 38 ); }
+
+QSplitter::handle { background: rgb( 30, 41, 57 ); }
+QSplitter::handle:hover { background: rgb( 227, 114, 38 ); }
+
+/* -------------- EOF --------------- EOF --------------- EOF --------------- */

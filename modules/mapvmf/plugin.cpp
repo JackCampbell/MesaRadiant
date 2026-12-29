@@ -41,13 +41,182 @@
 #include "modulesystem/singletonmodule.h"
 
 #include "imap.h"
+#include "nameable.h"
+#include "math/vector.h"
 
 #include <kvpp/kvpp.h>
 
 #include <format>
+#include <functional>
+#include <sstream>
 #include <map>
+#include <set>
+#include <algorithm>
+#include <vector>
 
-// copied from plugins/mapq3/parse.cpp
+// highest VMF side id read or written: new faces get ids above it, so "sides" lists keep pointing at the faces they named
+static int g_maxSideId = 0;
+
+// KeyValues text of an element's children, quoted, blocks nested
+static void vmf_appendText( const kvpp::KV1ElementReadable<>& elem, std::string& text ){
+	for ( const auto& child : elem ) {
+		if ( child.getChildCount() > 0 ) {
+			text += std::format( "\"{}\"\n{{\n", child.getKey() );
+			vmf_appendText( child, text );
+			text += "}\n";
+		}
+		else {
+			text += std::format( "\"{}\" \"{}\"\n", child.getKey(), child.getValue() );
+		}
+	}
+}
+// one element (key and block) as KeyValues text
+static std::string vmf_text( const kvpp::KV1ElementReadable<>& elem ){
+	std::string text = std::format( "\"{}\"\n{{\n", elem.getKey() );
+	vmf_appendText( elem, text );
+	return text + "}\n";
+}
+// what a side has beyond what radiant's brush keeps: dispinfo, smoothing_groups...; with the plane, to move dispinfo's
+// startposition along when the brush is moved
+static std::string vmf_sideExtra( const kvpp::KV1ElementReadable<>& side ){
+	std::string text;
+	for ( const auto& child : side ) {
+		const auto key = child.getKey();
+		for ( const char* known : { "id", "plane", "material", "uaxis", "vaxis", "rotation", "lightmapscale" } )
+			if ( string_equal_nocase( std::string( key ).c_str(), known ) )
+				goto next;
+		if ( child.getChildCount() > 0 )
+			text += vmf_text( child );
+		else
+			text += std::format( "\"{}\" \"{}\"\n", key, child.getValue() );
+	next:;
+	}
+	if ( side.hasChild( "dispinfo" ) )
+		text = std::format( "\"plane\" \"{}\"\n", side["plane"].getValue() ) + text;
+	return text;
+}
+// copies a read element's children under a written one
+static void vmf_copy( const kvpp::KV1ElementReadable<>& from, kvpp::KV1ElementWritable<std::string>& to ){
+	for ( const auto& child : from ) {
+		auto& copy = to.addChild( child.getKey(), child.getValue() );
+		vmf_copy( child, copy );
+	}
+}
+// an object's editor{} block as KeyValues text without the visgroupid that becomes its layer: the rest (other visgroups,
+// Hammer group, color, comments...) is written back; sets the layer
+static std::string vmf_editorKept( const kvpp::KV1ElementReadable<>& editor, Layer*& layer, const std::function<Layer*( int32_t )>& fromId ){
+	std::string text = "\"editor\"\n{\n";
+	for ( const auto& child : editor ) {
+		if ( !layer && string_equal_nocase( std::string( child.getKey() ).c_str(), "visgroupid" ) && ( layer = fromId( child.getValue<int32_t>() ) ) )
+			continue;
+		text += std::format( "\"{}\" \"{}\"\n", child.getKey(), child.getValue() );
+	}
+	return text + "}\n";
+}
+// visgroup ids written in the map being saved
+static std::set<int> g_visgroupIds;
+// writes back what the node kept (vmf_editorKept, blocks): editor{} gets the node's layer as its visgroup and keeps
+// the other visgroups still written; a shown node is shown in its visgroups. Nodes without one get one when in a visgroup
+static void vmf_writeKept( const scene::Node& node, kvpp::KV1ElementWritable<std::string>& parent, bool withEditor = true ){
+	const int layerId = node.m_layer ? node.m_layer->m_mapId : 0;
+	const bool shown = !node.excluded( scene::Node::eHidden );
+	const auto writeEditor = [&]( const kvpp::KV1ElementReadable<>* kept ){
+		auto& editor = parent.addChild( "editor" );
+		if ( layerId > 0 )
+			editor.addChild( "visgroupid", layerId );
+		bool shownKeys = false;
+		if ( kept ) {
+			for ( const auto& child : *kept ) {
+				const std::string key( child.getKey() );
+				if ( string_equal_nocase( key.c_str(), "visgroupid" ) ) {
+					const int id = child.getValue<int32_t>();
+					if ( id != layerId && g_visgroupIds.contains( id ) )
+						editor.addChild( "visgroupid", id );
+				}
+				else if ( shown && ( string_equal_nocase( key.c_str(), "visgroupshown" ) || string_equal_nocase( key.c_str(), "visgroupautoshown" ) ) ) {
+					editor.addChild( key, 1 );
+					shownKeys = true;
+				}
+				else {
+					editor.addChild( key, child.getValue() );
+				}
+			}
+		}
+		if ( !shownKeys && ( !kept || !kept->hasChild( "visgroupshown" ) ) ) {
+			editor.addChild( "visgroupshown", 1 );
+			editor.addChild( "visgroupautoshown", 1 );
+		}
+	};
+	bool editorWritten = false;
+	if ( !node.m_mapFormatData.empty() ) {
+		const kvpp::KV1 kept( node.m_mapFormatData );
+		for ( const auto& block : kept ) {
+			if ( string_equal_nocase( std::string( block.getKey() ).c_str(), "editor" ) ) {
+				writeEditor( &block );
+				editorWritten = true;
+			}
+			else {
+				vmf_copy( block, parent.addChild( block.getKey(), block.getValue() ) );
+			}
+		}
+	}
+	if ( !editorWritten && withEditor && layerId > 0 )
+		writeEditor( nullptr );
+}
+// a VMF side plane, "(x y z) (x y z) (x y z)"
+static bool vmf_plane( const char* text, Vector3 p[3] ){
+	return sscanf( text, " (%f %f %f) (%f %f %f) (%f %f %f)", &p[0][0], &p[0][1], &p[0][2], &p[1][0], &p[1][1], &p[1][2], &p[2][0], &p[2][1], &p[2][2] ) == 9;
+}
+// writes a side's kept data (vmf_sideExtra) after its plane: dispinfo's startposition, the corner vbsp starts the
+// displacement at, moves with the plane points from where they were read to where they are now
+// ponytail: follows the 3 plane points (exact for moves and rotations); faces whose plane points get recomputed
+// (clipper, vertex editing) can start at another corner, then storing the start corner on the face is the fix
+static void vmf_writeSideExtra( const char* extra, const Vector3 plane[3], kvpp::KV1ElementWritable<std::string>& side ){
+	const kvpp::KV1 kv( extra );
+	if ( !kv.hasChild( "smoothing_groups" ) )
+		side["smoothing_groups"] = 0;
+	Vector3 was[3];
+	// unmoved: kept as read (mapping it anyway leaves float noise like -3.6e-12 in startposition)
+	const bool moved = kv.hasChild( "plane" ) && vmf_plane( std::string( kv["plane"].getValue() ).c_str(), was )
+		&& !( vector3_equal_epsilon( was[0], plane[0], 1e-3f ) && vector3_equal_epsilon( was[1], plane[1], 1e-3f ) && vector3_equal_epsilon( was[2], plane[2], 1e-3f ) );
+	for ( const auto& child : kv ) {
+		if ( string_equal_nocase( std::string( child.getKey() ).c_str(), "plane" ) )
+			continue;
+		auto& copy = side.addChild( child.getKey(), child.getValue() );
+		vmf_copy( child, copy );
+		if ( moved && string_equal_nocase( std::string( child.getKey() ).c_str(), "dispinfo" ) && child.hasChild( "startposition" ) ) {
+			const PlanePointsMap map( was, plane );
+			Vector3 start;
+			if ( !map.valid() || sscanf( std::string( child["startposition"].getValue() ).c_str(), " [%f %f %f]", &start[0], &start[1], &start[2] ) != 3 )
+				continue;
+			start = map.point( start );
+			for ( int k = 0; k < 3; ++k )
+				start[k] = std::round( start[k] * 1000 ) / 1000 + 0.f; // + 0: no "-0"
+			copy["startposition"] = std::format( "[{} {} {}]", start[0], start[1], start[2] );
+			if ( !map.turns() )
+				continue;
+			// the displacement's world space vectors turn with the brush, as Hammer turns them; their lengths are kept,
+			// files have normals that aren't unit long
+			for ( const char* field : { "normals", "offsets", "offset_normals" } ) {
+				if ( !child.hasChild( field ) )
+					continue;
+				for ( const auto& row : child[field] ) {
+					std::string text;
+					std::istringstream in{ std::string( row.getValue() ) };
+					for ( Vector3 v; in >> v[0] >> v[1] >> v[2]; ) {
+						v = map.vector( v );
+						text += std::format( "{}{} {} {}", text.empty() ? "" : " ", v[0], v[1], v[2] );
+					}
+					copy[field][row.getKey()] = text;
+				}
+			}
+		}
+	}
+}
+
+// copied from plugins/mapq3/parse.cpp; file local: mapq3's class of the same name would otherwise replace its inline
+// functions at load time
+namespace {
 class LayersParser
 {
 	Layers& m_layers;
@@ -93,17 +262,23 @@ public:
 
 		m_layers.m_currentLayer = &m_layers.m_children.front();
 	}
-	bool read_layers( kvpp::KV1ElementReadable<std::string_view>& visgroups ){
-		for ( auto& visgroup : visgroups ) {
-			auto& layer = m_layers.m_children.emplace_back( visgroup["name"].getValue().data(), nullptr );
-			layer.m_parentIndex = LAYERIDXPARENT;
-			sscanf(visgroup["color"].getValue().data(), "%d %d %d", &layer.m_color[ 0 ], &layer.m_color[ 1 ], &layer.m_color[ 2 ]);
-			m_visgroupidMap[visgroup["visgroupid"].getValue<int32_t>()] = &layer;
+	// visgroups nest: a layer's parent index is its parent's place in the flat list construct_tree() links
+	bool read_layers( const kvpp::KV1ElementReadable<std::string_view>& visgroups, int parentIndex = LAYERIDXPARENT ){
+		for ( const auto& visgroup : visgroups ) {
+			if ( !string_equal_nocase( std::string( visgroup.getKey() ).c_str(), "visgroup" ) )
+				continue;
+			auto& layer = m_layers.m_children.emplace_back( std::string( visgroup["name"].getValue() ).c_str(), nullptr );
+			layer.m_parentIndex = parentIndex;
+			sscanf( std::string( visgroup["color"].getValue() ).c_str(), "%d %d %d", &layer.m_color[ 0 ], &layer.m_color[ 1 ], &layer.m_color[ 2 ] );
+			layer.m_mapId = visgroup["visgroupid"].getValue<int32_t>();
+			m_visgroupidMap[layer.m_mapId] = &layer;
+			read_layers( visgroup, static_cast<int>( m_layers.m_children.size() ) - 1 );
 		}
 		return true;
 	}
 	Layer* from_visgroupid(int32_t visgroupid) {
-		return m_visgroupidMap[visgroupid];
+		const auto it = m_visgroupidMap.find( visgroupid );
+		return it == m_visgroupidMap.end() ? nullptr : it->second;
 	}
 	Layer* getCurrentLayer(){
 		return m_layersVec[ m_currentLayer ].operator->();
@@ -112,6 +287,7 @@ public:
 		return &m_layers.m_children.front();
 	}
 };
+} // namespace
 
 inline MapImporter* Node_getMapImporter( scene::Node& node ){
 	return NodeTypeCast<MapImporter>::cast( node );
@@ -171,115 +347,163 @@ public:
 
 		LayersParser layersParser( root );
 
-		for ( auto elem : kv1 ) {
+		const std::function<Layer*( int32_t )> fromId = [&]( int32_t id ){ return layersParser.from_visgroupid( id ); };
+		// Hammer hides an object of a hidden visgroup by its editor{} visgroupshown (or visgroupautoshown) "0"
+		const auto editorHidden = []( const kvpp::KV1ElementReadable<>& editor ){
+			for ( const char* key : { "visgroupshown", "visgroupautoshown" } )
+				if ( editor.hasChild( key ) && editor[key].getValue() == "0" )
+					return true;
+			return false;
+		};
+		// one solid: its sides go through radiant's Valve 220 brush importer
+		const auto readSolid = [&]( const kvpp::KV1ElementReadable<>& e, scene::Node& entity, bool hidden ){
+			// Hammer saves its cordon walls into the map while cordoning, marked cordonsolid, and drops them when reading
+			if ( e.hasChild( "editor" ) && e["editor"].hasChild( "cordonsolid" ) && e["editor"]["cordonsolid"].getValue() == "1" )
+				return;
+			scene::Node& solid( GlobalBrushCreator().createBrush() );
+			solid.m_layer = nullptr;
+			std::vector<int> sideIds;
+			std::vector<std::string> sideExtras;
+			for ( const auto& solidelem : e ) {
+				if (string_equal_nocase(solidelem.getKey().data(), "side")) {
+					sideIds.push_back( solidelem["id"] ? solidelem["id"].getValue<int>() : 0 );
+					g_maxSideId = std::max( g_maxSideId, sideIds.back() );
+					sideExtras.push_back( vmf_sideExtra( solidelem ) );
+
+					float uvaxis[2][4] = { { 1, 0, 0, 0 }, { 0, -1, 0, 0 } };
+					float scale[2] = { 0.25f, 0.25f };
+					auto uaxis = solidelem["uaxis"];
+					auto vaxis = solidelem["vaxis"];
+					sscanf(uaxis.getValue().data(), "[%f %f %f %f] %f", &uvaxis[0][0], &uvaxis[0][1], &uvaxis[0][2], &uvaxis[0][3], &scale[0]);
+					sscanf(vaxis.getValue().data(), "[%f %f %f %f] %f", &uvaxis[1][0], &uvaxis[1][1], &uvaxis[1][2], &uvaxis[1][3], &scale[1]);
+
+					// quoted: material names can have spaces ("DECALS/NO PARKING")
+					std::string faceData = std::format("{} \"{}\" [{} {} {} {}] [{} {} {} {}] {} {} {} {}\n}}\n",
+						solidelem["plane"].getValue(), solidelem["material"].getValue(),
+						uvaxis[0][0], uvaxis[0][1], uvaxis[0][2], uvaxis[0][3],
+						uvaxis[1][0], uvaxis[1][1], uvaxis[1][2], uvaxis[1][3],
+						solidelem["rotation"] ? solidelem["rotation"].getValue() : "0", // Hammer's defaults when a hand-written side leaves them out
+						scale[0], scale[1],
+						solidelem["lightmapscale"] ? solidelem["lightmapscale"].getValue() : "16"
+					);
+
+					MapImporter* importer = Node_getMapImporter( solid );
+					StringInputStream istream( faceData );
+					importer->importTokens( NewScriptTokeniser( istream ) );
+				}  else if (string_equal_nocase(solidelem.getKey().data(), "editor")) {
+					solid.m_mapFormatData += vmf_editorKept( solidelem, solid.m_layer, fromId );
+					hidden |= editorHidden( solidelem );
+				}
+			}
+			GlobalBrushCreator().Brush_setFaceIds( solid, sideIds.data(), sideIds.size() );
+			std::vector<const char*> extras;
+			for ( const std::string& extra : sideExtras )
+				extras.push_back( extra.c_str() );
+			GlobalBrushCreator().Brush_setFaceExtras( solid, extras.data(), extras.size() );
+			if ( !solid.m_layer ) {
+				solid.m_layer = layersParser.getFirstlayer();
+			}
+			if ( hidden ) // hidden in Hammer (by its Hide command or a hidden visgroup): hidden here too, written back in hidden{}
+				solid.enable( scene::Node::eHidden );
+			NodeSmartReference solidnode( solid );
+			if ( !Node_getTraversable( entity ) ) {
+				globalWarningStream() << "FIXME: bad solid data in " << Node_getEntity( entity )->getClassName() << '\n';
+			} else {
+				Node_getTraversable( entity )->insert( solidnode );
+			}
+		};
+		// world or entity; hidden{} blocks hold hidden ones, and hidden solids inside visible ones
+		const auto readEntity = [&]( const kvpp::KV1ElementReadable<>& elem, bool hidden ){
+			const auto isSolid = []( const kvpp::KV1ElementReadable<>& e ){
+				return string_equal_nocase( e.getKey().data(), "solid" ) && e.hasChild( "side" );
+			};
+			bool hasSolids = false;
+			EntityClass* entityClass = NULL;
+			for ( const auto& e : elem ) {
+				if ( isSolid( e ) )
+					hasSolids = true;
+				else if ( string_equal_nocase( e.getKey().data(), "hidden" ) )
+					for ( const auto& h : e )
+						hasSolids |= isSolid( h );
+			}
+			for ( const auto& e : elem ) {
+				if (string_equal_nocase(e.getKey().data(), "classname")) {
+					entityClass = GlobalEntityClassManager().findOrInsert( e.getValue().data(), hasSolids );
+				}
+			}
+			if ( !entityClass ) {
+				globalWarningStream() << "no classname in entity" << '\n';
+				return;
+			}
+			scene::Node& entity( entityTable.createEntity( entityClass ) );
+			entity.m_layer = nullptr;
+			for ( const auto& e : elem ) {
+				if (string_equal_nocase(e.getKey().data(), "id")) {
+					// FIXME: do we need to keep track of this?
+				} else if (string_equal_nocase(e.getKey().data(), "solid")) {
+					if ( !e.hasChild("side") ) {
+						Node_getEntity( entity )->setKeyValue( e.getKey().data(), e.getValue().data() );
+						continue;
+					}
+					readSolid( e, entity, hidden );
+				} else if (string_equal_nocase(e.getKey().data(), "hidden")) {
+					for ( const auto& h : e )
+						if ( isSolid( h ) )
+							readSolid( h, entity, true );
+				} else if (string_equal_nocase(e.getKey().data(), "editor")) {
+					entity.m_mapFormatData += vmf_editorKept( e, entity.m_layer, fromId );
+					hidden |= editorHidden( e ) && !hasSolids; // a brush entity's own flag: its solids carry theirs
+				} else if ( e.getChildCount() > 0 && !string_equal_nocase( e.getKey().data(), "connections" ) ) {
+					entity.m_mapFormatData += vmf_text( e ); // blocks the editor doesn't use (world's Hammer group{}s): written back
+				} else if (string_equal_nocase(e.getKey().data(), "connections")) {
+					for ( const auto& connection : e ) {
+						Node_getEntity( entity )->addOutput( connection.getKey().data(), connection.getValue().data() );
+					}
+				} else {
+					if (hasSolids && string_equal_nocase(e.getKey().data(), "origin")) {
+						// do nothing
+					} else {
+						Node_getEntity( entity )->setKeyValue( e.getKey().data(), e.getValue().data() );
+					}
+				}
+			}
+			if ( !entity.m_layer ) {
+				entity.m_layer = layersParser.getFirstlayer();
+			}
+			if ( hidden )
+				entity.enable( scene::Node::eHidden );
+			NodeSmartReference node( entity );
+			Node_getTraversable( root )->insert( node );
+		};
+
+		std::string cordons;
+		for ( auto& elem : kv1 ) {
 			auto key = elem.getKey();
 			if (string_equal_nocase(key.data(), "versioninfo")) {
-				for ( auto e : elem ) {
+				for ( const auto& e : elem ) {
 					if (string_equal_nocase(e.getKey().data(), "mapversion")) {
 						mapversion = e.getValue<int>();
 					}
 				}
 			} else if (string_equal_nocase(key.data(), "cameras")) {
 				// FIXME: do we care about any of this?
-			} else if (string_equal_nocase(key.data(), "cordon")) {
-				// FIXME: do we care about any of this?
+			} else if (string_equal_nocase(key.data(), "cordon") || string_equal_nocase(key.data(), "cordons")) {
+				cordons += vmf_text( elem ); // the editor doesn't use them: written back as read
 			} else if (string_equal_nocase(key.data(), "visgroups")) {
 				layersParser.read_layers( elem );
 			} else if (string_equal_nocase(key.data(), "world") || string_equal_nocase(key.data(), "entity")) {
-				bool hasSolids = false;
-				EntityClass* entityClass = NULL;
-				for ( auto e : elem ) {
-					if (string_equal_nocase(e.getKey().data(), "solid")) {
-						if ( e.hasChild("side") ) {
-							hasSolids = true;
-						}
-					}
-				}
-				for ( auto e : elem ) {
-					if (string_equal_nocase(e.getKey().data(), "classname")) {
-						entityClass = GlobalEntityClassManager().findOrInsert( e.getValue().data(), hasSolids );
-					}
-				}
-				if ( !entityClass ) {
-					globalWarningStream() << "no classname in entity" << '\n';
-					continue;
-				}
-				scene::Node& entity( entityTable.createEntity( entityClass ) );
-				entity.m_layer = nullptr;
-				for ( auto e : elem ) {
-					if (string_equal_nocase(e.getKey().data(), "id")) {
-						// FIXME: do we need to keep track of this?
-					} else if (string_equal_nocase(e.getKey().data(), "solid")) {
-						if ( !e.hasChild("side") ) {
-							Node_getEntity( entity )->setKeyValue( e.getKey().data(), e.getValue().data() );
-							continue;
-						}
-						scene::Node& solid( GlobalBrushCreator().createBrush() );
-						solid.m_layer = nullptr;
-						for ( auto solidelem : e ) {
-							if (string_equal_nocase(solidelem.getKey().data(), "side")) {
-
-								float uvaxis[2][4];
-								float scale[2];
-								auto uaxis = solidelem["uaxis"];
-								auto vaxis = solidelem["vaxis"];
-								sscanf(uaxis.getValue().data(), "[%f %f %f %f] %f", &uvaxis[0][0], &uvaxis[0][1], &uvaxis[0][2], &uvaxis[0][3], &scale[0]);
-								sscanf(vaxis.getValue().data(), "[%f %f %f %f] %f", &uvaxis[1][0], &uvaxis[1][1], &uvaxis[1][2], &uvaxis[1][3], &scale[1]);
-
-								std::string faceData = std::format("{} {} [{} {} {} {}] [{} {} {} {}] {} {} {} {}\n}}\n",
-									solidelem["plane"].getValue(), solidelem["material"].getValue(),
-									uvaxis[0][0], uvaxis[0][1], uvaxis[0][2], uvaxis[0][3],
-									uvaxis[1][0], uvaxis[1][1], uvaxis[1][2], uvaxis[1][3],
-									solidelem["rotation"].getValue(),
-									scale[0], scale[1],
-									solidelem["lightmapscale"].getValue()
-								);
-
-								MapImporter* importer = Node_getMapImporter( solid );
-								StringInputStream istream( faceData );
-								importer->importTokens( NewScriptTokeniser( istream ) );
-							}  else if (string_equal_nocase(solidelem.getKey().data(), "editor")) {
-								if ( solidelem.hasChild("visgroupid") ) {
-									int32_t visgroupid = solidelem["visgroupid"].getValue<int32_t>();
-									solid.m_layer = layersParser.from_visgroupid(visgroupid);
-								}
-							}
-						}
-						if ( !solid.m_layer ) {
-							solid.m_layer = layersParser.getFirstlayer();
-						}
-						NodeSmartReference solidnode( solid );
-						if ( !Node_getTraversable( entity ) ) {
-							globalWarningStream() << "FIXME: bad solid data in " << Node_getEntity( entity )->getClassName() << '\n';
-						} else {
-							Node_getTraversable( entity )->insert( solidnode );
-						}
-					} else if (string_equal_nocase(e.getKey().data(), "editor")) {
-						if ( e.hasChild("visgroupid") ) {
-							int32_t visgroupid = e["visgroupid"].getValue<int32_t>();
-							entity.m_layer = layersParser.from_visgroupid(visgroupid);
-						}
-					} else if (string_equal_nocase(e.getKey().data(), "connections")) {
-						for ( auto connection : e ) {
-							Node_getEntity( entity )->addOutput( connection.getKey().data(), connection.getValue().data() );
-						}
-					} else {
-						if (hasSolids && string_equal_nocase(e.getKey().data(), "origin")) {
-							// do nothing
-						} else {
-							Node_getEntity( entity )->setKeyValue( e.getKey().data(), e.getValue().data() );
-						}
-					}
-				}
-				if ( !entity.m_layer ) {
-					entity.m_layer = layersParser.getFirstlayer();
-				}
-				NodeSmartReference node( entity );
-				Node_getTraversable( root )->insert( node );
+				readEntity( elem, false );
+			} else if (string_equal_nocase(key.data(), "hidden")) {
+				for ( const auto& e : elem )
+					if ( string_equal_nocase( e.getKey().data(), "entity" ) )
+						readEntity( e, true );
 			}
 		}
-
-		GlobalRadiant().Map_setVersion( mapversion );
+		if ( Layers* layers = Node_getLayers( root ) )
+			layers->m_mapFormatData = cordons;
+		// the version is the edited map's: not set by maps read as func_instance models, or pasted
+		if ( const Nameable* nameable = NodeTypeCast<Nameable>::cast( root ); nameable && string_equal_suffix( GlobalRadiant().getMapName(), nameable->name() ) )
+			GlobalRadiant().Map_setVersion( mapversion );
 		layersParser.construct_tree();
 	}
 	class MapVMFWriteKeyValue : public Entity::Visitor
@@ -294,7 +518,22 @@ public:
 			m_element[key] = value;
 		}
 	};
-	class MapVMFWriteOutput : public Entity::OutputVisitor
+	// the FGD defaults of keys the entity lacks, once each: a class lists a key again for each base that declares it
+template<typename Writer>
+static void vmf_writeDefaults( Entity& entity, Writer& writer ){
+	const char *write_default_keyvalues = GlobalRadiant().getGameDescriptionKeyValue( "write_default_keyvalues" );
+	if ( !write_default_keyvalues || !string_equal( write_default_keyvalues, "1" ) )
+		return;
+	std::set<std::string> written;
+	for ( const auto& [ key, attr ] : entity.getEntityClass().m_attributes ) {
+		std::string lower = key.c_str();
+		std::transform( lower.begin(), lower.end(), lower.begin(), ::tolower );
+		if ( !entity.hasKeyValue( key.c_str() ) && written.insert( lower ).second )
+			writer.addChild( key.c_str(), attr.m_value.c_str() );
+	}
+}
+
+class MapVMFWriteOutput : public Entity::OutputVisitor
 	{
 		kvpp::KV1ElementWritable<std::string>& m_element;
 	public:
@@ -307,7 +546,9 @@ public:
 	class MapVMFWalker : public scene::Traversable::Walker
 	{
 		mutable int64_t m_childID; // global element index, seems to be shared between entities and solids
+		mutable std::set<int> m_sideIds; // side ids written so far
 		mutable int64_t m_childIndex;
+		mutable bool m_entityHidden = false; // the entity being written went in a hidden{} block
 		int64_t m_worldIndex;
 		kvpp::KV1Writer<std::string>& m_writer;
 	public:
@@ -340,10 +581,10 @@ public:
 			virtual void writeFloat( double f ) {
 				m_lines.back().append( std::format( "{} ", f ) );
 			}
-			void forEachLine( int64_t& childID, kvpp::KV1ElementWritable<std::string>& solid, std::function<void(int64_t& childID, std::string& line, kvpp::KV1ElementWritable<std::string>& side)> func ) {
+			void forEachLine( kvpp::KV1ElementWritable<std::string>& solid, std::function<void(std::string& line, kvpp::KV1ElementWritable<std::string>& side)> func ) {
 				for ( auto line : m_lines ) {
 					if ( line[0] == '(' ) {
-						func( childID, line, solid.addChild("side") );
+						func( line, solid.addChild("side") );
 					}
 				}
 			}
@@ -357,28 +598,57 @@ public:
 			// FIXME: this sucks and could surely be done better.
 			MapVMFTokenWriter writer;
 			exporter->exportTokens( writer );
-			writer.forEachLine( m_childID, solid, [](int64_t& childID, std::string& line, kvpp::KV1ElementWritable<std::string>& side){
+
+			// side ids: keep the ones read from the file; new faces and copies of a face already written get fresh ones
+			std::vector<int> ids, exported;
+			std::vector<std::string> extras; // per exported face
+			GlobalBrushCreator().Brush_forEachFace( node, makeCallback( [&]( const _QERFaceData& face ){
+				int id = face.id;
+				if ( face.contributes ) {
+					if ( id <= 0 || !m_sideIds.insert( id ).second ) {
+						id = ++g_maxSideId;
+						m_sideIds.insert( id );
+					}
+					exported.push_back( id );
+					extras.push_back( face.extra );
+				}
+				ids.push_back( id );
+			} ) );
+			GlobalBrushCreator().Brush_setFaceIds( node, ids.data(), ids.size() ); // same ids on the next save
+			std::size_t sideIndex = 0;
+			writer.forEachLine( solid, [&]( std::string& line, kvpp::KV1ElementWritable<std::string>& side ){
 				double points[3][3];
-				char material[128];
 				double uaxis[4];
 				double vaxis[4];
 				double rotation;
 				double scale[2];
 				double lightmapscale;
-				sscanf(line.c_str(), "( %lf %lf %lf ) ( %lf %lf %lf ) ( %lf %lf %lf ) %128s [ %lf %lf %lf %lf ] [ %lf %lf %lf %lf ] %lf %lf %lf %lf",
-					&points[0][0], &points[0][1], &points[0][2], &points[1][0], &points[1][1], &points[1][2], &points[2][0], &points[2][1], &points[2][2],
-					material, &uaxis[0], &uaxis[1], &uaxis[2], &uaxis[3], &vaxis[0], &vaxis[1], &vaxis[2], &vaxis[3], &rotation, &scale[0], &scale[1],
+				// the material is what is between the third point and the texture axes: it can have spaces
+				std::size_t materialStart = 0;
+				for ( int i = 0; i < 3; ++i )
+					materialStart = line.find( ')', materialStart ) + 1;
+				const std::size_t materialEnd = line.find( " [ ", materialStart );
+				std::string material = line.substr( materialStart, materialEnd - materialStart );
+				material.erase( 0, material.find_first_not_of( ' ' ) );
+				material.erase( material.find_last_not_of( ' ' ) + 1 );
+				sscanf(line.c_str(), "( %lf %lf %lf ) ( %lf %lf %lf ) ( %lf %lf %lf )",
+					&points[0][0], &points[0][1], &points[0][2], &points[1][0], &points[1][1], &points[1][2], &points[2][0], &points[2][1], &points[2][2] );
+				sscanf(line.c_str() + materialEnd, " [ %lf %lf %lf %lf ] [ %lf %lf %lf %lf ] %lf %lf %lf %lf",
+					&uaxis[0], &uaxis[1], &uaxis[2], &uaxis[3], &vaxis[0], &vaxis[1], &vaxis[2], &vaxis[3], &rotation, &scale[0], &scale[1],
 					&lightmapscale
 				);
-				side["id"] = childID++;
+				const std::size_t k = sideIndex++;
+				side["id"] = k < exported.size() ? exported[k] : ++g_maxSideId;
 				side["plane"] = std::format( "({} {} {}) ({} {} {}) ({} {} {})", points[0][0], points[0][1], points[0][2], points[1][0], points[1][1], points[1][2], points[2][0], points[2][1], points[2][2] );
 				side["material"] = material;
 				side["uaxis"] = std::format( "[{} {} {} {}] {}", uaxis[0], uaxis[1], uaxis[2], uaxis[3], scale[0] );
 				side["vaxis"] = std::format( "[{} {} {} {}] {}", vaxis[0], vaxis[1], vaxis[2], vaxis[3], scale[1] );
 				side["rotation"] = std::format( "{}", rotation );
 				side["lightmapscale"] = std::format( "{}", lightmapscale );
-				side["smoothing_groups"] = 0; // FIXME: make configurable
+				const Vector3 plane[3] = { Vector3( points[0][0], points[0][1], points[0][2] ), Vector3( points[1][0], points[1][1], points[1][2] ), Vector3( points[2][0], points[2][1], points[2][2] ) };
+				vmf_writeSideExtra( k < extras.size() ? extras[k].c_str() : "", plane, side );
 			});
+			vmf_writeKept( node, solid );
 		}
 		virtual bool pre( scene::Node& node ) const {
 			Entity* entity = Node_getEntity( node );
@@ -388,41 +658,29 @@ public:
 					entity->forEachKeyValue( visitor );
 					MapVMFWriteOutput outputVisitor( m_writer["world"] );
 					entity->forEachOutput( outputVisitor );
-					const char *write_default_keyvalues = GlobalRadiant().getGameDescriptionKeyValue( "write_default_keyvalues" );
-					if (write_default_keyvalues && string_equal(write_default_keyvalues, "1"))
-					{
-						const auto& entityClass = entity->getEntityClass();
-						for (const auto& [ key, attr ] : entityClass.m_attributes)
-						{
-							if (!entity->hasKeyValue(key.c_str()))
-							{
-								m_writer["world"].addChild(key.c_str(), attr.m_value.c_str());
-							}
-						}
-					}
+					vmf_writeDefaults( *entity, m_writer["world"] );
+					vmf_writeKept( node, m_writer["world"], false );
 					m_childIndex = m_worldIndex;
+					m_entityHidden = false;
 				} else {
-					auto& child = m_writer.addChild("entity");
+					m_entityHidden = node.excluded( scene::Node::eHidden ); // hidden entities go in a top level hidden{}, as Hammer writes them
+					auto& child = m_entityHidden ? m_writer.addChild("hidden").addChild("entity") : m_writer.addChild("entity");
 					MapVMFWriteKeyValue visitor( child, m_childID );
 					entity->forEachKeyValue( visitor );
 					MapVMFWriteOutput outputVisitor( child );
 					entity->forEachOutput( outputVisitor );
-					const char *write_default_keyvalues = GlobalRadiant().getGameDescriptionKeyValue( "write_default_keyvalues" );
-					if (write_default_keyvalues && string_equal(write_default_keyvalues, "1"))
-					{
-						const auto& entityClass = entity->getEntityClass();
-						for (const auto& [ key, attr ] : entityClass.m_attributes)
-						{
-							if (!entity->hasKeyValue(key.c_str()))
-							{
-								child.addChild(key.c_str(), attr.m_value.c_str());
-							}
-						}
-					}
+					vmf_writeDefaults( *entity, child );
+					vmf_writeKept( node, child );
 					m_childIndex = m_writer.getChildCount() - 1;
+					// a func_instance: its map is shown under it, not part of this map
+					if ( entity->getEntityClass().instance )
+						return false;
 				}
 			} else if ( Node_isBrush( node ) ) {
-				writeSolid( node, m_writer[m_childIndex].addChild("solid") );
+				auto& top = m_writer[m_childIndex];
+				auto& entity = m_entityHidden ? top["entity"] : top;
+				// hidden solids go in their entity's hidden{}, a hidden entity's too, as Hammer writes them
+				writeSolid( node, ( node.excluded( scene::Node::eHidden ) ? entity["hidden"] : entity ).addChild("solid") );
 			}
 
 			return true;
@@ -443,25 +701,63 @@ public:
 		writer["versioninfo"]["formatversion"] = 100; // not sure what this corresponds to
 		writer["versioninfo"]["prefab"] = 0; // FIXME: make configurable
 
-#if 0
-		// write visgroups
-		auto* layers = Node_getLayers( root );
-		auto& visgroups = writer.addChild("visgroups");
-		layers->update_ownIndices();
-		layers->forEach([&]( Layer& layer ){
-			auto& visgroup = visgroups.addChild("visgroup");
-			visgroup["name"] = layer.m_name.c_str();
-			visgroup["visgroupid"] = layer.m_ownIndex;
-			visgroup["color"] = std::format("{} {} {}", layer.m_color[0], layer.m_color[1], layer.m_color[2]);
-		});
-#endif
+		// visgroups: the layer tree; layers keep the ids they were read with, new ones get unused ids. The default layer
+		// (objects in no visgroup) isn't one: its sublayers go where it is
+		g_visgroupIds.clear();
+		if ( Layers* layers = Node_getLayers( root ) ) {
+			Layer* defaultLayer = layers->m_children.empty() ? nullptr : &layers->m_children.front();
+			if ( defaultLayer && ( defaultLayer->m_mapId != 0 || !string_equal( defaultLayer->m_name.c_str(), "Default Layer" ) ) )
+				defaultLayer = nullptr;
+			std::vector<Layer*> unnumbered;
+			layers->forEach( [&]( Layer& layer ){
+				if ( &layer != defaultLayer && ( layer.m_mapId <= 0 || !g_visgroupIds.insert( layer.m_mapId ).second ) )
+					unnumbered.push_back( &layer );
+			} );
+			for ( Layer* layer : unnumbered ) {
+				layer->m_mapId = g_visgroupIds.empty() ? 1 : *g_visgroupIds.rbegin() + 1;
+				g_visgroupIds.insert( layer->m_mapId );
+			}
+			std::function<void( Layer&, kvpp::KV1ElementWritable<std::string>& )> writeLayers = [&]( Layer& layer, kvpp::KV1ElementWritable<std::string>& parent ){
+				for ( Layer& child : layer.m_children ) {
+					if ( &child == defaultLayer ) {
+						writeLayers( child, parent );
+						continue;
+					}
+					auto& visgroup = parent.addChild( "visgroup" );
+					visgroup["name"] = child.m_name.c_str();
+					visgroup["visgroupid"] = child.m_mapId;
+					visgroup["color"] = std::format( "{} {} {}", child.m_color[0], child.m_color[1], child.m_color[2] );
+					writeLayers( child, visgroup );
+				}
+			};
+			writeLayers( *layers, writer["visgroups"] );
+		}
+
+		// ids given in the editor (overlay "sides" picks) can be above the highest one read: new faces go above them all
+		struct MaxSideId : scene::Traversable::Walker {
+			bool pre( scene::Node& node ) const override {
+				if ( Node_isBrush( node ) )
+					GlobalBrushCreator().Brush_forEachFace( node, makeCallback( []( const _QERFaceData& face ){ g_maxSideId = std::max( g_maxSideId, face.id ); } ) );
+				return true;
+			}
+		};
+		traverse( root, MaxSideId() );
 
 		// traverse tree
 		traverse(root, MapVMFWalker( writer, writer.getChildCount() ));
 
 		// extra garbage
 		writer["cameras"]["activecamera"] = -1; // shrug
-		writer["cordons"]["active"] = 0;
+		// cordons as read; radiant's region isn't written
+		const Layers* layers = Node_getLayers( root );
+		if ( layers && !layers->m_mapFormatData.empty() ) {
+			const kvpp::KV1 cordons( layers->m_mapFormatData );
+			for ( const auto& cordon : cordons )
+				vmf_copy( cordon, writer.addChild( cordon.getKey(), cordon.getValue() ) );
+		}
+		else {
+			writer["cordons"]["active"] = 0;
+		}
 
 		// bake and write
 		auto baked = writer.bake();

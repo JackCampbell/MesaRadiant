@@ -28,6 +28,7 @@
 #include "imodel.h"
 #include "igl.h"
 #include "ifilesystem.h"
+#include "ifilter.h"
 #include "iundo.h"
 #include "ifiletypes.h"
 #include "iscriplib.h"
@@ -121,6 +122,20 @@ public:
 	}
 };
 
+// View > Camera > Game View on: editor helper models (models/editor/...) aren't drawn
+bool g_gameView = false;
+class GameViewFlag : public Filter
+{
+public:
+	void setActive( bool active ) override {
+		g_gameView = active;
+	}
+} g_gameViewFlag;
+
+class ModelMDLDependencies : public ModelDependencies, public GlobalFilterModuleRef
+{
+};
+
 class ModelMDLAPI : public TypeSystemRef
 {
 	MDLModelLoader m_modelmdl;
@@ -130,13 +145,14 @@ public:
 
 	ModelMDLAPI(){
 		GlobalFiletypesModule::getTable().addType( Type::Name, Name, filetype_t( "mdl models", "*.mdl" ) );
+		GlobalFilterSystem().addFilter( g_gameViewFlag, EXCLUDE_GAMEVIEW );
 	}
 	ModelLoader* getTable(){
 		return &m_modelmdl;
 	}
 };
 
-typedef SingletonModule<ModelMDLAPI, ModelDependencies> ModelMDLModule;
+typedef SingletonModule<ModelMDLAPI, ModelMDLDependencies> ModelMDLModule;
 
 ModelMDLModule g_ModelMDLModule;
 

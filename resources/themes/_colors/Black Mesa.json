@@ -1,0 +1,19 @@
+{
+    "ColorTexBroBackground": [0.039, 0.039, 0.039],
+    "ColorModBroBackground": [0.039, 0.039, 0.039],
+    "ColorCameraBackground": [0.055, 0.062, 0.075],
+    "ColorGridBackground"  : [0.225803, 0.225803, 0.225803],
+    "ColorGridMajor"       : [0.294118, 0.294118, 0.294118],
+    "ColorGridMinor"       : [0.254902, 0.254902, 0.254902],
+    "ColorGridText"        : [0.972549, 0.972549, 0.972549],
+    "ColorGridBlocks"      : [1.0, 1.0, 1.0],
+    "ColorGridWorldspawn"  : [0.0, 0.0, 0.0],
+    "ColorGridSelection"   : [0.890, 0.447, 0.149],
+    "ColorCameraSelection" : [0.890, 0.447, 0.149],
+    "ColorClipperSplit"    : [0.890, 0.694, 0.173],
+    "ColorGridActive"      : [0.516136, 0.516136, 0.516136],
+    "ColorCameraIcon"      : [0.890, 0.694, 0.173],
+    "ColorAxisX"           : [1.0, 0.145, 0.227],
+    "ColorAxisY"           : [0.4, 0.85, 0.35],
+    "ColorAxisZ"           : [0.227, 0.420, 0.659]
+}

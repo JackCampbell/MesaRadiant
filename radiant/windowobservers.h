@@ -48,7 +48,11 @@ inline ModifierFlags modifiers_for_state( Qt::KeyboardModifiers state ){
 	if ( state & Qt::KeyboardModifier::ShiftModifier ) {
 		modifiers |= c_modifierShift;
 	}
+#ifdef __APPLE__
+	if ( state & ( Qt::KeyboardModifier::ControlModifier | Qt::KeyboardModifier::MetaModifier ) ) { // Command, and the Control key
+#else
 	if ( state & Qt::KeyboardModifier::ControlModifier ) {
+#endif
 		modifiers |= c_modifierControl;
 	}
 	if ( state & Qt::KeyboardModifier::AltModifier ) {

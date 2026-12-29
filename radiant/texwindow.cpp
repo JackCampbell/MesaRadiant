@@ -26,6 +26,7 @@
 //
 
 #include "texwindow.h"
+#include <functional>
 
 #include "debugging/debugging.h"
 
@@ -79,6 +80,9 @@
 #include "select.h"
 #include "plugin.h"
 #include "gtkdlgs.h"
+#include <QInputDialog>
+void MaterialEditor_dialog( const char* material, const char* newText ); // choreowindow.cpp
+#include <QRegularExpression>
 #include "gtkmisc.h"
 #include "mainframe.h"
 #include "findtexturedialog.h"
@@ -509,7 +513,9 @@ bool Texture_IsShown( IShader* shader, const TextureBrowser& textureBrowser ){
 		}
 	}
 
-	if( Texture_filtered( path_get_filename_start( shader->getName() ), textureBrowser ) ){
+	// the filter also finds Source materials by their %keywords
+	if( Texture_filtered( path_get_filename_start( shader->getName() ), textureBrowser )
+	 && string_in_string_nocase( shader->getMaterialInfo( "%keywords" ), textureBrowser.m_filter_string.c_str() ) == 0 ){
 		return false;
 	}
 
@@ -746,7 +752,8 @@ void TextureBrowser_ShowDirectory( const char* directory ){
 		GlobalShaderSystem().foreachShaderName( makeCallback( TextureCategoryLoadShader( directory, shaders_count ) ) );
 		globalOutputStream() << "Showing " << shaders_count << " shaders.\n";
 
-		if ( g_pGameDescription->mGameType != "doom3" ) {
+		// a Source .vtf without a .vmt is no material: list only the materials, like Hammer
+		if ( g_pGameDescription->mGameType != "doom3" && g_pGameDescription->mGameType != "source" ) {
 			// load remaining texture files
 			Radiant_getImageModules().foreachModule( LoadTexturesByTypeVisitor( StringStream<64>( GlobalTexturePrefix_get(), directory ) ) );
 		}
@@ -759,6 +766,10 @@ void TextureBrowser_ShowDirectory( const char* directory ){
 	TextureBrowser_updateTitle();
 }
 /* loads directory, containing a shader + focuses on it */
+void TextureBrowser_ShowDirectoryOfShader( TextureBrowser& texBro, const char* shader );
+void TextureBrowser_ShowDirectoryOfShader( const char* shader ){ // the panel's
+	TextureBrowser_ShowDirectoryOfShader( g_TexBro, shader );
+}
 void TextureBrowser_ShowDirectoryOfShader( TextureBrowser& texBro, const char* shader ){
 	const StringRange range( strchr( shader, '/' ) + 1, strrchr( shader, '/' ) + 1 );
 	if( !range.empty() ){
@@ -867,8 +878,16 @@ IShader* Texture_At( TextureBrowser& textureBrowser, int mx, int my ){
    By mouse click
    ==============
  */
+// a material picker's hook: clicks go to it (accept: a double click), not onto the selection
+std::function<void( const char*, bool )> g_texturePick;
+
 void SelectTexture( TextureBrowser& textureBrowser, int mx, int my, bool texturizeSelection ){
 	IShader* shader = Texture_At( textureBrowser, mx, my );
+	if ( shader != 0 && g_texturePick ) {
+		TextureBrowser_SetSelectedShader( textureBrowser, shader->getName() );
+		g_texturePick( shader->getName(), false );
+		return;
+	}
 	if ( shader != 0 ) {
 		TextureBrowser_SetSelectedShader( textureBrowser, shader->getName() );
 		TextureBrowser_textureSelected( shader->getName() );
@@ -1643,6 +1662,25 @@ void TextureBrowser_ContextMenu( TextureBrowser& texBro, qreal deviceScale ){
 		DoShaderView( shader->getShaderFileName(), shader->getName(), true );
 	} )->setDisabled( shader->IsDefault() );
 
+	menu->addAction( "Create Material...", [&](){ // a new .vmt in the game folder, in the Material Editor
+		std::string dir = shader->IsDefault() ? std::string() : std::string( shader->getName() );
+		if ( string_equal_prefix_nocase( dir.c_str(), "materials/" ) )
+			dir.erase( 0, 10 );
+		dir = dir.substr( 0, dir.find_last_of( '/' ) + 1 );
+		bool ok = false;
+		const QString name = QInputDialog::getText( texBro.m_parent, "Create Material", "Material (under materials/):",
+		                                            QLineEdit::Normal, QString::fromStdString( dir + "new_material" ), &ok ).trimmed();
+		if ( ok && !name.isEmpty() ) {
+			const std::string n = QString( name ).replace( '\\', '/' ).remove( QRegularExpression( "\\.vmt$" ) ).toStdString();
+			const std::string text = std::string( "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"" ) + n + "\"\n\t\"$surfaceprop\" \"concrete\"\n}\n";
+			// once the menu has let go of its shader: saving reloads the shaders, which must hold no other reference
+			QTimer::singleShot( 0, [n, text]{ MaterialEditor_dialog( n.c_str(), text.c_str() ); } );
+		}
+	} );
+	menu->addAction( "Edit Material...", [&](){
+		QTimer::singleShot( 0, [n = std::string( shader->getName() )]{ MaterialEditor_dialog( n.c_str(), "" ); } ); // see Create Material
+	} )->setDisabled( shader->IsDefault() );
+
 	menu->addAction( "Shader Info", [&](){
 		DoShaderInfoDlg( shader->getName(), shader->getShaderFileName(), "Shader Info" );
 	} )->setDisabled( shader->IsDefault() );
@@ -1748,6 +1786,10 @@ protected:
 	}
 	void paintGL() override
 	{
+		// moved to a screen with another pixel ratio (Retina 2, a plain monitor 1): Qt does not call resizeGL for it, and
+		// the old ratio would scale the mouse (a dragged brush ran ahead of the cursor) and the view
+		if ( devicePixelRatioF() != m_scale )
+			resizeGL( width(), height() );
 		GlobalOpenGL_debugAssertNoErrors();
 		m_texBro.draw();
 		GlobalOpenGL_debugAssertNoErrors();
@@ -1768,6 +1810,10 @@ protected:
 		}
 	}
 	void mouseDoubleClick( MousePresses::Result press ){
+		if ( press == MousePresses::Left2x && g_texturePick ) {
+			g_texturePick( m_texBro.m_shader.c_str(), true );
+			return;
+		}
 		/* load directory, containing active shader + focus on it */
 		if ( press == MousePresses::Left2x && !TextureBrowser::wads ) {
 			TextureBrowser_ShowDirectoryOfShader( m_texBro, m_texBro.m_shader.c_str() );
@@ -1939,6 +1985,15 @@ void RefreshShaders(){
 	ScopeDisableScreenUpdates disableScreenUpdates( "Processing...", "Loading Shaders" );
 	GlobalShaderSystem().refresh();
 	TextureBrowser_constructTreeStore(); /* texturebrowser tree update on vfs restart */
+	UpdateAllWindows();
+}
+
+// one material saved (edited or new): only it is read again; the panel shows it in its folder
+void RefreshShader( const char* name ){
+	const auto shader = StringStream( GlobalTexturePrefix_get(), name );
+	GlobalShaderSystem().reloadShader( shader );
+	TextureBrowser_constructTreeStore(); // a new folder
+	TextureBrowser_ShowDirectoryOfShader( shader );
 	UpdateAllWindows();
 }
 

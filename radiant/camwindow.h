@@ -22,6 +22,7 @@
 #pragma once
 
 #include "generic/vector.h"
+#include <functional>
 #include "signal/signalfwd.h"
 
 class QWidget;
@@ -42,6 +43,11 @@ void GlobalCamera_setCamWnd( CamWnd& camwnd );
 
 void CamWnd_constructToolbar( class QToolBar* toolbar );
 void CamWnd_registerShortcuts();
+// the next left click in the 3D view picks the named entity under it (nullptr: none there); an empty function cancels
+void CamWnd_pickEntity( std::function<void( class Entity* )> pick );
+bool CamWnd_q3Controls(); // the Q3Radiant controls preference (Space clone nudges)
+// the next left click in the 3D view gives the brush or model point under it (no surface: not called); nullptr cancels
+void CamWnd_pickPoint( std::function<void( const BasicVector3<float>& )> pick );
 
 void GlobalCamera_Benchmark();
 

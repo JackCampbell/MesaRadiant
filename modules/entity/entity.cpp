@@ -67,7 +67,7 @@ inline scene::Node& entity_for_eclass( EntityClass* eclass ){
 			return New_Group( eclass );
 		}
 	}
-	else if ( !string_empty( eclass->modelpath() ) ) {
+	else if ( !string_empty( eclass->modelpath() ) || EntityClass_findAttribute( *eclass, "NPCType" ) != nullptr ) { // npc_maker: its NPC's
 		return New_EclassModel( eclass );
 	}
 	else
@@ -110,8 +110,13 @@ inline scene::Node& node_for_eclass( EntityClass* eclass ){
 	{
 		for (const auto& [ key, attr ] : eclass->m_attributes)
 		{
-			Node_getEntity(node)->setKeyValue(key.c_str(), attr.m_value.c_str());
+			if ( !string_equal( attr.m_type.c_str(), "flag" ) ) // a flag's entry would clear the flags; set below
+				Node_getEntity(node)->setKeyValue(key.c_str(), attr.m_value.c_str());
 		}
+		// flags: the sum of those the FGD marks : 1, as Hammer sets them
+		for ( const auto& [ name, list ] : eclass->flags )
+			if ( list.defaults != 0 )
+				Node_getEntity( node )->setKeyValue( name.c_str(), std::to_string( list.defaults ).c_str() );
 	}
 
 	return node;
@@ -124,6 +129,7 @@ EntityCreator::OutputChangedFunc KeyValue::m_entityOutputChanged = 0;
 Counter* EntityKeyValues::m_counter = 0;
 
 bool g_showNames = true;
+bool g_showTargetLabels = false;
 bool g_showBboxes = false;
 bool g_showConnections = true;
 int g_showNamesDist = 512;
@@ -159,11 +165,33 @@ inline Entity* ScenePath_getEntity( const scene::Path& path ){
 	return entity;
 }
 
+static bool ( *g_customClassFilter )( const char* ) = nullptr;
+class filter_entity_custom : public EntityFilter
+{
+public:
+	bool filter( const Entity& entity ) const override {
+		return g_customClassFilter != nullptr && g_customClassFilter( entity.getClassName() );
+	}
+};
+filter_entity_custom g_filter_entity_custom;
+
 class Quake3EntityCreator : public EntityCreator
 {
 public:
 	scene::Node& createEntity( EntityClass* eclass ) override {
 		return node_for_eclass( eclass );
+	}
+	void setClassFilter( bool ( *match )( const char* classname ) ) override {
+		g_customClassFilter = match;
+	}
+	bool effectsPlaying() const override {
+		return g_effectLastDrawn >= 0 && entity_effectTime() - g_effectLastDrawn < 0.5f;
+	}
+	void forEachParticleSystem( const std::function<void( const char* name )>& visit ) const override {
+		particles_forEach( visit );
+	}
+	void renderParticleSystem( Renderer& renderer, const char* name, const Vector3& viewer, float time, Vector3& mins, Vector3& maxs ) const override {
+		particles_render( renderer, name, viewer, time, mins, maxs );
 	}
 	void setKeyValueChangedFunc( KeyValueChangedFunc func ) override {
 		EntityKeyValues::setKeyValueChangedFunc( func );
@@ -252,6 +280,12 @@ public:
 	}
 	bool getShowNames() override {
 		return g_showNames;
+	}
+	void setShowTargetLabels( bool show ) override {
+		g_showTargetLabels = show;
+	}
+	bool getShowTargetLabels() override {
+		return g_showTargetLabels;
 	}
 	void setShowBboxes( bool showBboxes ) override {
 		g_showBboxes = showBboxes;
@@ -389,6 +423,40 @@ public:
 
 filter_entity_point g_filter_entity_point;
 
+// Game View: entities the game draws nothing for: lights, logic, triggers, editor helpers
+class filter_entity_gameview : public EntityFilter
+{
+public:
+	bool filter( const Entity& entity ) const override {
+		const EntityClass& eclass = entity.getEntityClass();
+		if ( string_equal_prefix( entity.getClassName(), "trigger_" ) || string_equal_prefix( entity.getClassName(), "filter_" ) )
+			return true;
+		if ( entity.isContainer() || eclass.decal_is || eclass.overlay_is || !string_empty( entity.getKeyValue( "NPCType" ) ) // npc_maker: its NPC
+		  || string_equal( entity.getClassName(), "keyframe_rope" ) || string_equal( entity.getClassName(), "move_rope" ) )
+			return false;
+		const char* model = entity.getKeyValue( "model" );
+		if ( string_empty( model ) )
+			model = eclass.m_modelpath.c_str(); // the FGD's studio()
+		// props, NPCs, env_sprite stay; models/editor/ ones are helpers
+		return string_empty( model ) || string_equal_prefix( model, "models/editor/" );
+	}
+};
+
+filter_entity_gameview g_filter_entity_gameview;
+bool entity_filteredBesidesGameView( Entity& entity ){
+	return entity_filtered( entity, &g_filter_entity_gameview );
+}
+
+// Game View on: what stays drawn loses its editor-only extras (angle arrows)
+bool g_entityGameView = false;
+class GameViewFlag : public Filter
+{
+public:
+	void setActive( bool active ) override {
+		g_entityGameView = active;
+	}
+} g_entityGameViewFlag;
+
 #include "qerplugin.h"
 
 void Entity_InitFilters(){
@@ -400,11 +468,14 @@ void Entity_InitFilters(){
 	}
 	add_entity_filter( g_filter_entity_world, EXCLUDE_ENT, true );
 	add_entity_filter( g_filter_entity_point, EXCLUDE_POINT_ENT );
+	add_entity_filter( g_filter_entity_gameview, EXCLUDE_GAMEVIEW );
+	GlobalFilterSystem().addFilter( g_entityGameViewFlag, EXCLUDE_GAMEVIEW );
 	add_entity_filter( g_filter_entity_trigger, EXCLUDE_TRIGGERS );
 	add_entity_filter( g_filter_entity_misc_model, EXCLUDE_MODELS );
 	add_entity_filter( g_filter_entity_doom3model, EXCLUDE_MODELS );
 	add_entity_filter( g_filter_entity_light, EXCLUDE_LIGHTS );
 	add_entity_filter( g_filter_entity_path, EXCLUDE_PATHS );
+	add_entity_filter( g_filter_entity_custom, EXCLUDE_CUSTOM );
 }
 
 
@@ -425,8 +496,11 @@ void Entity_Construct( EGameType gameType ){
 	}
 
 	g_stupidQuakeBug = ( g_gameType == eGameTypeQuake1 );
+	void Fitted_construct();
+	Fitted_construct();
 
 	GlobalPreferenceSystem().registerPreference( "SI_ShowNames", BoolImportStringCaller( g_showNames ), BoolExportStringCaller( g_showNames ) );
+	GlobalPreferenceSystem().registerPreference( "SI_ShowTargetLabels", BoolImportStringCaller( g_showTargetLabels ), BoolExportStringCaller( g_showTargetLabels ) );
 	GlobalPreferenceSystem().registerPreference( "SI_ShowBboxes", BoolImportStringCaller( g_showBboxes ), BoolExportStringCaller( g_showBboxes ) );
 	GlobalPreferenceSystem().registerPreference( "SI_ShowConnections", BoolImportStringCaller( g_showConnections ), BoolExportStringCaller( g_showConnections ) );
 	GlobalPreferenceSystem().registerPreference( "SI_ShowNamesDist", IntImportStringCaller( g_showNamesDist ), IntExportStringCaller( g_showNamesDist ) );
@@ -465,7 +539,9 @@ void Entity_Construct( EGameType gameType ){
 	}
 }
 
+void Fitted_destroy();
 void Entity_Destroy(){
+	Fitted_destroy();
 	GlobalShaderCache().detachRenderable( StaticRenderableConnectionLines::instance() );
 
 	GlobalShaderCache().release( "$PIVOT" );
@@ -474,4 +550,5 @@ void Entity_Destroy(){
 	Doom3Group_destroy();
 	MiscModel_destroy();
 	Light_Destroy();
+	particles_release();
 }

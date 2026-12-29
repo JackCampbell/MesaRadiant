@@ -112,6 +112,36 @@ public:
 	virtual int getFlags() const = 0;
 // get the transparency value
 	virtual float getTrans() const = 0;
+	// textured drawing's colour: Source water's $fogcolor
+	virtual void getTint( float tint[3] ) const { tint[0] = tint[1] = tint[2] = 1; }
+	// Source material extras, see the VMT loader: base texture matrix (column-major 4x4) at time (seconds) and
+	// whether it moves; the animated frame at time (nullptr: not animated); $detail and its scale; VMT facts by key
+	// ("shader", "%keywords", "$surfaceprop", "$selfillum"; water's "reflection": "r g b" its Fresnel pass blends toward,
+	// "reflecttint": "r g b", "fogrange": "start end", "refraction": "r g b amount" ($refracttint, $refractamount; only
+	// with a $refracttexture))
+	virtual bool getTexMatrix( float time, float matrix[16], bool& animated ) const { return false; }
+	virtual qtexture_t* getFrame( float time ) const { return nullptr; }
+	virtual qtexture_t* getDetail( float scale[2] ) const { return nullptr; }
+	virtual const char* getMaterialInfo( const char* key ) const { return ""; }
+	// the textured colour (rgb) and alpha at time when proxies drive $color / $color2 / $alpha; false: getTint / getTrans hold
+	virtual bool getColour( float time, float colour[4] ) const { return false; }
+	// $selfillum with a $selfillummask: the base texture with the mask as its alpha (nullptr: the base alpha is the mask)
+	virtual qtexture_t* getSelfIllum() const { return nullptr; }
+	// Source water: its $normalmap as it is (getTexture is that map shaded as ripples), frame 0; nullptr otherwise
+	virtual qtexture_t* getNormalMap() const { return nullptr; }
+// Source $decalscale: world units per texel of a decal material
+	virtual float getDecalScale() const = 0;
+	// Source Subrect material: the piece of its texture it uses, x y width height in texture pixels
+	virtual bool getSubrect( float rect[4] ) const { return false; }
+// Source displacement blend materials: layer 0 is $basetexture, 1..3 $basetexture2..4; null past the material's layers.
+// scale: the layer's $textureN_uvscale. multiBlend: Lightmapped_4WayBlend (vertex multiblend), else alphas blend
+	virtual qtexture_t* getBlendLayer( std::size_t layer, float scale[2] = nullptr ) const = 0;
+	// a 4-way blend layer's $textureN_lumstart, _lumend, _blendstart, _blendend and $lumblendfactorN
+	virtual void getBlendLuminance( std::size_t layer, float params[5] ) const {
+		const float none[5] = { 0, 1, 0, 1, 1 };
+		std::copy_n( none, 5, params );
+	}
+	virtual bool isMultiBlend() const = 0;
 // test if it's a true shader, or a default shader created to wrap around a texture
 	virtual bool IsDefault() const = 0;
 // get the alphaFunc
@@ -145,6 +175,10 @@ public:
 	virtual void realise() = 0;
 	virtual void unrealise() = 0;
 	virtual void refresh() = 0;
+	// reads one material again from its file (a new one is added): "materials/x/y", without .vmt
+	virtual void reloadShader( const char* name ) {}
+	// Source: the map's skyname ("" for none), drawn on tools/toolsskybox faces as a sky cube
+	virtual void setSourceSky( const char* name ) {}
 // activate the shader for a given name and return it
 // will return the default shader if name is not found
 	virtual IShader* getShaderForName( const char* name ) = 0;

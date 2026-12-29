@@ -46,11 +46,17 @@
 #include "namekeys.h"
 
 #include "entity.h"
+#include "materialsurface.h"
+#include "texturelib.h"
+#include "ibrush.h"
+#include <functional>
+#include <map>
 
 /// The "origin" key directly controls the entity's local-to-parent transform.
 
 const char EXCLUDE_NAME[] = "worldspawn";
 
+extern bool g_entityGameView;
 class Group
 {
 	EntityKeyValues m_entity;
@@ -72,7 +78,8 @@ class Group
 	RenderableArrow m_arrow;
 	bool m_anglesDraw;
 	void updateAnglesDraw(){
-		m_anglesDraw = m_entity.getEntityClass().has_angles || m_entity.hasKeyValue( "angle" ) || m_entity.hasKeyValue( "angles" );
+		const EntityClass& eclass = m_entity.getEntityClass();
+		m_anglesDraw = EntityClass_showsAngle( eclass ) || ( eclass.m_attributes.empty() && ( m_entity.hasKeyValue( "angle" ) || m_entity.hasKeyValue( "angles" ) ) );
 		SceneChangeNotify();
 	}
 	typedef MemberCaller<Group, void(), &Group::updateAnglesDraw> UpdateAnglesDrawCaller;
@@ -80,12 +87,187 @@ class Group
 	Callback<void()> m_transformChanged;
 	Callback<void()> m_evaluateTransform;
 
+	// func_water_analog (Black Mesa): its brush is all nodraw, the game draws "WaterMaterial" on its top
+	mutable MaterialSurface m_water;
+	void waterMaterialChanged( const char* value ){
+		m_water.materialChanged( value );
+		SceneChangeNotify();
+	}
+	typedef MemberCaller<Group, void(const char*), &Group::waterMaterialChanged> WaterMaterialChangedCaller;
+	// the up-facing faces of the visible child brushes, built each frame (few faces)
+	void renderWater( Renderer& renderer ) const {
+		Shader* shader = m_water.shader();
+		if ( shader == nullptr )
+			return;
+		const qtexture_t& texture = shader->getTexture();
+		const float scale = 0.25f; // hammer's default texture scale
+		const float tw = std::max( 1.f, float( texture.width ) ) * scale, th = std::max( 1.f, float( texture.height ) ) * scale;
+		m_water.m_polygons.clear();
+		struct Walker final : scene::Traversable::Walker {
+			std::function<void( scene::Node& )> visit;
+			bool pre( scene::Node& node ) const override {
+				if ( Node_isBrush( node ) && node.visible() )
+					visit( node );
+				return false;
+			}
+		} walker;
+		walker.visit = [&]( scene::Node& brush ){
+			std::vector<Plane3> planes;
+			GlobalBrushCreator().Brush_forEachFace( brush, makeCallback( [&]( const _QERFaceData& face ){
+				planes.push_back( plane3_for_points( Vector3( face.m_p0 ), Vector3( face.m_p1 ), Vector3( face.m_p2 ) ) );
+			} ) );
+			for ( std::size_t i = 0; i < planes.size(); ++i ) {
+				const Vector3 normal = planes[i].normal();
+				if ( normal.z() < 0.7f )
+					continue;
+				Vector3 s, t;
+				faceAxes( normal, s, t );
+				const Vector3 centre = normal * ( planes[i].dist() + 0.1f ); // just above the nodraw face
+				const float big = 65536;
+				std::vector<Vector3> points{ centre - ( s + t ) * big, centre + ( s - t ) * big, centre + ( s + t ) * big, centre - ( s - t ) * big };
+				for ( std::size_t j = 0; j < planes.size() && points.size() > 2; ++j )
+					if ( j != i )
+						points = polygon_clipped( points, planes[j] );
+				if ( points.size() < 3 )
+					continue;
+				MaterialSurface::Polygon& polygon = m_water.m_polygons.emplace_back();
+				polygon.normal = normal;
+				for ( const Vector3& point : points )
+					polygon.uvs.emplace_back( vector3_dot( point, s ) / tw, vector3_dot( point, t ) / th );
+				polygon.points = std::move( points );
+			}
+		};
+		const_cast<TraversableNodeSet&>( m_traverse ).traverse( walker );
+		m_water.draw( renderer );
+	}
+
+	// func_conveyor_bms while selected: its faces' materials slide along "direction" at "speed" units a second, drawn
+	// over the faces the direction lies in
+	mutable std::map<std::string, MaterialSurface> m_conveyor;
+	void renderConveyor( Renderer& renderer ) const {
+		Vector3 angles( 0, 0, 0 );
+		string_parse_vector3( m_entity.getKeyValue( "direction" ), angles );
+		const float p = degrees_to_radians( angles.x() ), y = degrees_to_radians( angles.y() );
+		const Vector3 dir( std::cos( p ) * std::cos( y ), std::cos( p ) * std::sin( y ), -std::sin( p ) );
+		float speed = 150;
+		string_parse_float( m_entity.getKeyValue( "speed" ), speed );
+		const float shift = speed * entity_effectTime();
+		for ( auto& [name, surface] : m_conveyor )
+			surface.m_polygons.clear();
+		struct Walker final : scene::Traversable::Walker {
+			std::function<void( scene::Node& )> visit;
+			bool pre( scene::Node& node ) const override {
+				if ( Node_isBrush( node ) && node.visible() )
+					visit( node );
+				return false;
+			}
+		} walker;
+		walker.visit = [&]( scene::Node& brush ){
+			std::vector<Plane3> planes;
+			std::vector<std::string> shaders;
+			GlobalBrushCreator().Brush_forEachFace( brush, makeCallback( [&]( const _QERFaceData& face ){
+				planes.push_back( plane3_for_points( Vector3( face.m_p0 ), Vector3( face.m_p1 ), Vector3( face.m_p2 ) ) );
+				shaders.push_back( face.m_shader );
+			} ) );
+			for ( std::size_t i = 0; i < planes.size(); ++i ) {
+				const Vector3 normal = planes[i].normal();
+				const Vector3 along = dir - normal * vector3_dot( dir, normal );
+				if ( vector3_length( along ) < 0.5f || string_equal_prefix_nocase( shaders[i].c_str(), "materials/tools/" ) )
+					continue; // the direction goes through this face: nothing slides on it
+				const Vector3 u = vector3_normalised( along );
+				std::string material = shaders[i];
+				if ( string_equal_prefix_nocase( material.c_str(), "materials/" ) )
+					material.erase( 0, 10 );
+				MaterialSurface& surface = m_conveyor[material];
+				if ( string_empty( surface.name() ) ) {
+					surface.m_onFace = true;
+					surface.materialChanged( material.c_str() );
+				}
+				const Shader* shader = surface.shader();
+				if ( shader == nullptr )
+					continue;
+				// the face's own texture layout, slid back along the direction: its uv change per unit of `u`
+				std::vector<Vector3> points;
+				std::vector<Vector2> uvs;
+				GlobalBrushCreator().Brush_faceWinding( brush, i, points, uvs );
+				if ( points.size() < 3 )
+					continue;
+				if ( vector3_dot( vector3_cross( points[1] - points[0], points[2] - points[0] ), normal ) > 0 ) { // wound as the surface expects (s x t = -normal)
+					std::reverse( points.begin(), points.end() );
+					std::reverse( uvs.begin(), uvs.end() );
+				}
+				const Vector3 e1 = points[1] - points[0], e2 = points[2] - points[0];
+				const float a = vector3_dot( e1, e1 ), b = vector3_dot( e1, e2 ), c = vector3_dot( e2, e2 ), det = a * c - b * b;
+				if ( std::fabs( det ) < 1e-6f )
+					continue;
+				const float pu = vector3_dot( u, e1 ), qu = vector3_dot( u, e2 );
+				const float alpha = ( pu * c - qu * b ) / det, beta = ( qu * a - pu * b ) / det; // u = alpha e1 + beta e2
+				const Vector2 perUnit( alpha * ( uvs[1].x() - uvs[0].x() ) + beta * ( uvs[2].x() - uvs[0].x() ),
+				                       alpha * ( uvs[1].y() - uvs[0].y() ) + beta * ( uvs[2].y() - uvs[0].y() ) );
+				MaterialSurface::Polygon& polygon = surface.m_polygons.emplace_back();
+				polygon.normal = normal;
+				for ( const Vector2& uv : uvs )
+					polygon.uvs.emplace_back( uv.x() - perUnit.x() * shift, uv.y() - perUnit.y() * shift );
+				polygon.points = std::move( points );
+			}
+		};
+		const_cast<TraversableNodeSet&>( m_traverse ).traverse( walker );
+		for ( const auto& [name, surface] : m_conveyor )
+			surface.draw( renderer );
+		g_effectLastDrawn = entity_effectTime(); // keeps the camera redrawing
+	}
+
+	// env_embers while selected, as C_Embers (c_effects.cpp): "density" particle/fire sparks a second born in the brush
+	// volume, thrown along "angles" at "speed" plus up to speed/8 each way, slowing 1 unit/s; radius 1 -> 0, alpha 1 -> 0,
+	// rendercolor times 0.75..1 darkening to black over "lifetime" seconds
+	// ponytail: the game's per-frame sideways wander (+-0.025 of the heading a tick) is left out
+	mutable MaterialSurface m_embers;
+	void renderEmbers( Renderer& renderer, const VolumeTest& volume, const AABB& bounds ) const {
+		if ( !aabb_valid( bounds ) )
+			return;
+		if ( string_empty( m_embers.name() ) ) {
+			m_embers.m_tinted = true;
+			m_embers.materialChanged( "particle/fire" );
+		}
+		m_embers.m_polygons.clear();
+		Vector3 angles( 0, 0, 0 ), colour( 255, 255, 255 );
+		string_parse_vector3( m_entity.getKeyValue( "angles" ), angles );
+		string_parse_vector3( m_entity.getKeyValue( "rendercolor" ), colour );
+		const float p = degrees_to_radians( angles.x() ), y = degrees_to_radians( angles.y() );
+		const Vector3 dir( std::cos( p ) * std::cos( y ), std::cos( p ) * std::sin( y ), -std::sin( p ) );
+		float density = 50, life = 4, speed = 32;
+		string_parse_float( m_entity.getKeyValue( "density" ), density );
+		string_parse_float( m_entity.getKeyValue( "lifetime" ), life );
+		string_parse_float( m_entity.getKeyValue( "speed" ), speed );
+		life = std::max( 0.1f, life );
+		const int count = std::clamp( int( density * life ), 1, 300 );
+		const float time = entity_effectTime();
+		const auto random01 = []( unsigned k ){
+			k = ( k ^ 61 ) ^ ( k >> 16 ); k *= 9; k ^= k >> 4; k *= 0x27d4eb2d; k ^= k >> 15;
+			return ( k & 0xffffff ) / float( 0x1000000 );
+		};
+		for ( int k = 0; k < count; ++k ) {
+			const float t = time + life * k / count;
+			const float age = std::fmod( t, life ), f = age / life;
+			const unsigned seed = unsigned( k ) * 7919 + unsigned( t / life ) * 104729;
+			const Vector3 start = bounds.origin + Vector3( random01( seed ) * 2 - 1, random01( seed + 1 ) * 2 - 1, random01( seed + 2 ) * 2 - 1 ) * bounds.extents;
+			const Vector3 v = dir * speed + Vector3( random01( seed + 3 ) * 2 - 1, random01( seed + 4 ) * 2 - 1, random01( seed + 5 ) * 2 - 1 ) * ( speed / 8 );
+			const float v0 = std::max( 0.001f, float( vector3_length( v ) ) ), travel = std::max( 0.f, v0 * age - 0.5f * age * age );
+			const float ramp = ( 0.75f + 0.25f * random01( seed + 6 ) ) * ( 1 - f ) / 255;
+			const Vector4 c( colour.x() * ramp, colour.y() * ramp, colour.z() * ramp, 1 - f );
+			surface_addSprite( m_embers, start + v * ( travel / v0 ), 1 - f, volume.getViewer(), c );
+		}
+		m_embers.draw( renderer );
+		g_effectLastDrawn = entity_effectTime();
+	}
+
 	void construct(){
 		m_keyObservers.insert( "classname", ClassnameFilter::ClassnameChangedCaller( m_filter ) );
 		m_keyObservers.insert( Static<KeyIsName>::instance().m_nameKey, NamedEntity::IdentifierChangedCaller( m_named ) );
 		m_keyObservers.insert( "origin", OriginKey::OriginChangedCaller( m_originKey ) );
 		m_keyObservers.insert( "angle", m_anglesKey.getGroupAngleChangedCallback() );
 		m_keyObservers.insert( "angles", m_anglesKey.getAnglesChangedCallback() );
+		m_keyObservers.insert( "WaterMaterial", WaterMaterialChangedCaller( *this ) );
 		updateAnglesDraw();
 	}
 
@@ -167,13 +349,19 @@ public:
 	}
 
 	void renderSolid( Renderer& renderer, const VolumeTest& volume, const Matrix4& localToWorld, bool selected, bool childSelected, const AABB& childBounds ) const {
+		if ( !string_empty( m_water.name() ) )
+			renderWater( renderer );
+		if ( ( selected || childSelected ) && volume.fill() && string_equal_nocase( m_entity.getClassName(), "func_conveyor_bms" ) )
+			renderConveyor( renderer );
+		if ( ( selected || childSelected ) && volume.fill() && string_equal_nocase( m_entity.getClassName(), "env_embers" ) )
+			renderEmbers( renderer, volume, childBounds );
 		if ( m_renderName.excluded_not() ) {
 			// place name in the middle of the "children cloud"
 			m_name_origin = extents_valid( childBounds.extents.x() )? childBounds.origin : localToWorld.t().vec3();
 
-			if ( selected || childSelected || g_showNames )
+			if ( selected || childSelected || entity_namesShown() )
 				m_renderName.render( renderer, volume, g_matrix4_identity, selected, childSelected );
-			if ( m_anglesDraw && g_showAngles ) {
+			if ( m_anglesDraw && g_showAngles && !g_entityGameView ) {
 				if( selected || childSelected ){
 					renderer.PushState();
 					renderer.Highlight( Renderer::ePrimitive );
@@ -199,9 +387,9 @@ public:
 			// place name in the middle of the "children cloud"
 			m_name_origin = extents_valid( childBounds.extents.x() )? childBounds.origin : localToWorld.t().vec3();
 
-			if ( selected || childSelected || ( g_showNames && aabb_fits_view( childBounds, volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) )
+			if ( selected || childSelected || ( entity_namesShown() && aabb_fits_view( childBounds, volume.GetModelview(), volume.GetViewport(), g_showNamesRatio ) ) )
 				m_renderName.render( renderer, volume, g_matrix4_identity, selected, childSelected );
-			if ( m_anglesDraw && g_showAngles ) {
+			if ( m_anglesDraw && g_showAngles && !g_entityGameView ) {
 				if( selected || childSelected ){
 					renderer.PushState();
 					renderer.Highlight( Renderer::ePrimitive );

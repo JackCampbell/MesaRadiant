@@ -25,4 +25,6 @@ extern std::unordered_map<std::string, size_t> g_entityFlagFields;
 
 class QWidget* EntityInspector_constructWindow( QWidget* parent );
 void EntityInspector_construct();
+// the class chosen in the class list at the top of the inspector, null when its text names none
+class EntityClass* EntityInspector_chosenClass();
 void EntityInspector_destroy();

@@ -141,7 +141,7 @@ radiant_add_library(crnlib
 	INCLUDE_DIRECTORIES
 		${PROJECT_SOURCE_DIR}/libs/crnlib
 	DEPENDENCIES
-		wiferadiant-library-ddslib
+		cradiant-library-ddslib
 )
 
 # webplib

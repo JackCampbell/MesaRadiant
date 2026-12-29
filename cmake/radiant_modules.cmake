@@ -2,7 +2,7 @@
 
 function(radiant_add_module name)
 	cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "SOURCES;INCLUDE_DIRECTORIES;DEPENDENCIES;COMPILE_DEFINITIONS;COMPILE_OPTIONS")
-	set(target "wiferadiant-module-${name}")
+	set(target "cradiant-module-${name}")
 	if(EMSCRIPTEN)
 		add_executable(${target} ${ARG_SOURCES})
 	else()
@@ -73,12 +73,15 @@ radiant_add_module(entity
 		${PROJECT_SOURCE_DIR}/modules/entity/modelskinkey.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/namedentity.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/origin.cpp
+		${PROJECT_SOURCE_DIR}/modules/entity/particles.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/plugin.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/rotation.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/scale.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/skincache.cpp
 		${PROJECT_SOURCE_DIR}/modules/entity/targetable.cpp
 	DEPENDENCIES
+		sourcepp::kvpp
+		sourcepp::vtfpp
 		Qt6::Core
 		Qt6::Gui
 		Qt6::Widgets
@@ -106,11 +109,11 @@ radiant_add_module(image
 		${PROJECT_SOURCE_DIR}/modules/image/wal32.cpp
 		${PROJECT_SOURCE_DIR}/modules/image/webp.cpp
 	DEPENDENCIES
-		wiferadiant-library-ddslib
-		wiferadiant-library-etclib
-		wiferadiant-library-crnlib
-		wiferadiant-library-webplib
-		wiferadiant-library-stb
+		cradiant-library-ddslib
+		cradiant-library-etclib
+		cradiant-library-crnlib
+		cradiant-library-webplib
+		cradiant-library-stb
 		sourcepp::vtfpp
 )
 
@@ -186,9 +189,10 @@ radiant_add_module(shaders
 		${PROJECT_SOURCE_DIR}/modules/shaders/plugin.cpp
 		${PROJECT_SOURCE_DIR}/modules/shaders/shaders.cpp
 	DEPENDENCIES
-		wiferadiant-library-commandlib
+		cradiant-library-commandlib
 		LibXml2::LibXml2
 		sourcepp::kvpp
+		sourcepp::vtfpp
 )
 
 radiant_add_module(vfspk3
@@ -198,5 +202,5 @@ radiant_add_module(vfspk3
 		${PROJECT_SOURCE_DIR}/modules/vfspk3/vfspk3.cpp
 	DEPENDENCIES
 		LibXml2::LibXml2
-		wiferadiant-library-filematch
+		cradiant-library-filematch
 )

@@ -44,6 +44,7 @@
 #include "iscenegraph.h"
 
 #include <QFile>
+#include <filesystem>
 #include <QDialog>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -208,7 +209,7 @@ gamecombo_t gamecombo_for_dir( const char* dir ){
 	if ( found.is_valid() ) {
 		return gamecombo_t( found.m_index, found.m_dir.c_str(), false );
 	} else {
-		return gamecombo_t( globalGameComboConfiguration().num_games(), found.m_dir.c_str(), true );
+		return gamecombo_t( globalGameComboConfiguration().num_games(), dir, true ); // a custom folder: shown as is
 	}
 #if 0
 	if ( path_equal( dir, globalGameComboConfiguration().basegame_dir ) ) {
@@ -339,6 +340,7 @@ void Game_constructPreferences( PreferencesPage& page ){
 		for ( const auto& knowngame : globalGameComboConfiguration().knowngames() ) {
 			s_gameCombo.game_select->addItem( knowngame.m_name.c_str() );
 		}
+		s_gameCombo.game_select->addItem( "Custom" ); // any folder with a gameinfo.txt, e.g. opfor; picked in fs_game below
 
 #if 0
 		s_gameCombo.game_select->addItem( globalGameComboConfiguration().basegame );
@@ -444,74 +446,56 @@ void DoSides( EBrushPrefab type ){
 
 void DoAbout(){
 	QDialog dialog( MainFrame_getWindow(), Qt::Dialog | Qt::WindowCloseButtonHint );
-	dialog.setWindowTitle( "About WifeRadiant" );
-
+	dialog.setWindowTitle( "About MesaRadiant" );
+	auto *vbox = new QVBoxLayout( &dialog );
 	{
-		auto *vbox = new QVBoxLayout( &dialog );
+		auto *hbox = new QHBoxLayout;
+		hbox->setSpacing( 16 );
+		vbox->addLayout( hbox );
 		{
-			auto *hbox = new QHBoxLayout;
-			vbox->addLayout( hbox );
-			{
-				auto *label = new QLabel;
-				auto pixmap = new_local_image( "logo.png" );
-				pixmap.setDevicePixelRatio( label->devicePixelRatio() );
-				// target 0.5 of the image size
-				label->setPixmap( pixmap.scaledToHeight( pixmap.height() * label->devicePixelRatio() * pixmap.logicalDpiX() / ( 96 * 2 ), Qt::TransformationMode::SmoothTransformation ) );
-				hbox->addWidget( label, 0, Qt::AlignmentFlag::AlignCenter );
-			}
-
-			{
-				auto *label = new QLabel( "WifeRadiant " RADIANT_GIT_REVISION "\n"
-				                         __DATE__ "\n\n"
-				                         RADIANT_ABOUTMSG "\n\n"
-				                         "This program is free software\n"
-				                         "licensed under the GNU GPL (version 2).\n"
-				                       );
-				hbox->addWidget( label );
-			}
-
-			{
-				auto *buttons = new QDialogButtonBox( QDialogButtonBox::StandardButton::Ok, Qt::Orientation::Vertical );
-				QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
-				hbox->addWidget( buttons );
-				{
-					auto *button = buttons->addButton( "Credits", QDialogButtonBox::ButtonRole::NoRole );
-					QObject::connect( button, &QPushButton::clicked, [](){ QE_OpenURL( StringStream( AppPath_get(), "credits.html" ) ); } );
-					button->setEnabled( false );
-				}
-				{
-					auto *button = buttons->addButton( "Changelog", QDialogButtonBox::ButtonRole::NoRole );
-					QObject::connect( button, &QPushButton::clicked, [](){ QE_OpenURL( StringStream( AppPath_get(), "docs/changelog-custom.txt" ) ); } );
-				}
-				{
-					auto *button = buttons->addButton( "About Qt", QDialogButtonBox::ButtonRole::NoRole );
-					QObject::connect( button, &QPushButton::clicked, &QApplication::aboutQt );
-				}
-			}
+			auto *label = new QLabel;
+			QPixmap pixmap = new_local_image( "logo.png" );
+			const qreal ratio = dialog.devicePixelRatioF();
+			pixmap = pixmap.scaledToHeight( int( 128 * ratio ), Qt::TransformationMode::SmoothTransformation );
+			pixmap.setDevicePixelRatio( ratio );
+			label->setPixmap( pixmap );
+			hbox->addWidget( label, 0, Qt::AlignmentFlag::AlignTop );
 		}
 		{
-			{
-				auto *frame = new QGroupBox( "OpenGL Properties" );
-				vbox->addWidget( frame );
-				{
-					auto *form = new QFormLayout( frame );
-					form->addRow( "Vendor:", new QLabel( reinterpret_cast<const char*>( gl().glGetString( GL_VENDOR ) ) ) );
-					form->addRow( "Version:", new QLabel( reinterpret_cast<const char*>( gl().glGetString( GL_VERSION ) ) ) );
-					form->addRow( "Renderer:", new QLabel( reinterpret_cast<const char*>( gl().glGetString( GL_RENDERER ) ) ) );
-				}
-			}
-			{
-				auto *frame = new QGroupBox( "OpenGL Extensions" );
-				vbox->addWidget( frame );
-				{
-					auto *textView = new QPlainTextEdit( reinterpret_cast<const char*>( gl().glGetString( GL_EXTENSIONS ) ) );
-					textView->setReadOnly( true );
-					auto *box = new QVBoxLayout( frame );
-					box->addWidget( textView );
-				}
-			}
+			auto *label = new QLabel( "<h2>MesaRadiant</h2>"
+			                          "<p>Version " RADIANT_VERSION ", built " __DATE__ "</p>"
+			                          "<p>A level editor for Black Mesa: VMF maps with displacements, overlays and instances,<br>"
+			                          "Source materials, models, particles, sounds and choreography.</p>"
+			                          "<p>Based on <a href=\"https://github.com/erysdren/WifeRadiant\">WifeRadiant</a>, "
+			                          "a fork of <a href=\"https://github.com/Garux/netradiant-custom\">NetRadiant-custom</a>.<br>"
+			                          "Not affiliated with Crowbar Collective or Valve.</p>"
+			                          "<p>Free software under the GNU General Public License, version 2.</p>" );
+			label->setTextFormat( Qt::TextFormat::RichText );
+			label->setOpenExternalLinks( true );
+			label->setTextInteractionFlags( Qt::TextInteractionFlag::TextBrowserInteraction );
+			hbox->addWidget( label, 1 );
 		}
 	}
+	{
+		auto *frame = new QGroupBox( "OpenGL" );
+		vbox->addWidget( frame );
+		auto *form = new QFormLayout( frame );
+		const auto glString = []( GLenum name ){
+			const GLubyte *value = gl().glGetString( name );
+			return new QLabel( value != nullptr ? reinterpret_cast<const char*>( value ) : "?" );
+		};
+		form->addRow( "Vendor:", glString( GL_VENDOR ) );
+		form->addRow( "Version:", glString( GL_VERSION ) );
+		form->addRow( "Renderer:", glString( GL_RENDERER ) );
+	}
+	{
+		auto *buttons = new QDialogButtonBox( QDialogButtonBox::StandardButton::Ok );
+		QObject::connect( buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept );
+		auto *qt = buttons->addButton( "About Qt", QDialogButtonBox::ButtonRole::HelpRole );
+		QObject::connect( qt, &QPushButton::clicked, &QApplication::aboutQt );
+		vbox->addWidget( buttons );
+	}
+	vbox->setSizeConstraint( QLayout::SizeConstraint::SetFixedSize );
 	dialog.exec();
 }
 
@@ -1867,13 +1851,86 @@ protected:
 	}
 };
 
+// VMT and QC (Material Editor, Export Selected to MDL): their keys coloured, and listed while typing a word starting with $
+// or % (or two letters); ponytail: fixed word lists, not read from the game's shaders or studiomdl
+namespace
+{
+const QStringList c_vmtWords = {
+	"LightmappedGeneric", "VertexLitGeneric", "UnlitGeneric", "UnlitTwoTexture", "WorldVertexTransition", "Lightmapped_4WayBlend",
+	"Water", "Refract", "Sprite", "SpriteCard", "DecalModulate", "Modulate", "Cable", "Eyes", "EyeRefract", "Teeth", "MonitorScreen",
+	"WindowImposter", "Wireframe", "Patch", "Proxies", "include", "insert", "replace",
+	"$basetexture", "$basetexture2", "$basetexturetransform", "$basetexturetransform2", "$bumpmap", "$bumpmap2", "$bumpframe",
+	"$bumptransform", "$normalmap", "$ssbump", "$detail", "$detailscale", "$detailblendmode", "$detailblendfactor", "$detailtint",
+	"$detailtexturetransform", "$surfaceprop", "$surfaceprop2", "$translucent", "$alphatest", "$alphatestreference", "$additive",
+	"$alpha", "$nocull", "$decal", "$decalscale", "$nodecal", "$nofog", "$ignorez", "$writez", "$vertexcolor", "$vertexalpha",
+	"$model", "$halflambert", "$color", "$color2", "$envmap", "$envmapmask", "$envmaptint", "$envmapcontrast", "$envmapsaturation",
+	"$envmapframe", "$basealphaenvmapmask", "$normalmapalphaenvmapmask", "$selfillum", "$selfillummask", "$selfillumtint",
+	"$selfillumfresnel", "$phong", "$phongexponent", "$phongexponenttexture", "$phongboost", "$phongfresnelranges", "$phongtint",
+	"$rimlight", "$rimlightexponent", "$rimlightboost", "$rimmask", "$lightwarptexture", "$blendmodulatetexture", "$seamless_scale",
+	"$parallaxmap", "$parallaxmapscale", "$treesway", "$frame", "$frame2", "$reflecttexture", "$refracttexture", "$refractamount",
+	"$reflectamount", "$reflecttint", "$refracttint", "$fogenable", "$fogcolor", "$fogstart", "$fogend", "$abovewater",
+	"$bottommaterial", "$underwateroverlay", "$scroll1", "$scroll2", "$flowmap", "$flow_normaluvscale", "$forcecheap",
+	"$forceexpensive", "$cheapwaterstartdistance", "$cheapwaterenddistance", "$spriteorientation", "$spriteorigin",
+	"$minsize", "$maxsize", "$overbrightfactor", "$depthblend", "$no_draw", "$receiveflashlight", "$flashlightnolambert",
+	"%tooltexture", "%keywords", "%notooltexture", "%compilewater", "%compilenodraw", "%compileclip", "%compileplayerclip",
+	"%compilenpcclip", "%compileskip", "%compilesky", "%compile2dsky", "%compilehint", "%compilenonsolid", "%compiletrigger",
+	"%compileladder", "%compiledetail", "%compilefog", "%compilenolight", "%compilepassbullets", "%compileorigin",
+	"%compileareaportal", "%compileinvisible", "%noportal", "%playerclip", "%rectanglemap",
+	"AnimatedTexture", "animatedtexturevar", "animatedtextureframenumvar", "animatedtextureframerate", "TextureScroll",
+	"texturescrollvar", "texturescrollrate", "texturescrollangle", "Sine", "sineperiod", "sinemin", "sinemax", "resultvar",
+	"LinearRamp", "rate", "initialvalue", "UniformNoise", "minval", "maxval", "Equals", "Add", "Multiply", "srcvar1", "srcvar2",
+	"WaterLOD", "ToggleTexture", "toggletexturevar", "toggleshouldwrap", "ConveyorScroll", "texturescrolltransformvar" };
+const QStringList c_qcWords = {
+	"$modelname", "$cdmaterials", "$cd", "$cdtexture", "$pushd", "$popd", "$staticprop", "$surfaceprop", "$body", "$bodygroup",
+	"$model", "$sequence", "$animation", "$declaresequence", "$collisionmodel", "$collisionjoints", "$concave", "$maxconvexpieces",
+	"$mass", "$automass", "$inertia", "$damping", "$rotdamping", "$scale", "$origin", "$upaxis", "$texturegroup", "$definebone",
+	"$attachment", "$keyvalues", "$illumposition", "$lod", "$shadowlod", "$replacemodel", "$removemesh", "$nocull", "$opaque",
+	"$mostlyopaque", "$ambientboost", "$contents", "$cbox", "$bbox", "$hboxset", "$hbox", "$includemodel", "$include",
+	"$poseparameter", "$ikchain", "$weightlist", "$jigglebone", "$renamebone", "$renamematerial", "$alwayscollapse",
+	"$collapsebones", "$hierarchy", "$definemacro", "$definevariable", "$eyeposition", "$autocenter", "$centerbonesonverts",
+	"$noforcedfade", "$skipboneinbbox", "$sectionframes", "$lockbonelengths", "$unlockdefinebones", "$constantdirectionallight",
+	"$obsolete", "$collisiontext", "$externaltextures", "$heirarchy", "$lodautocenter", "$bonemerge", "$proceduralbones",
+	"$masstotal", "$rootbone", "$animblocksize", "$continue", "$skinnedlods", "$fps",
+	"fps", "loop", "snap", "activity", "fadein", "fadeout", "node", "transition", "blend", "blendwidth", "delta", "autoplay",
+	"addlayer", "blendlayer", "realtime", "hidden", "weightlist", "rotate", "event", "frame", "subtract", "worldspace", "iklock",
+	"ikrule", "replacebone", "replacematerial", "removemodel", "studio", "blank", "{", "}" };
+
+class CodeHighlighter final : public QSyntaxHighlighter
+{
+	const bool m_vmt;
+public:
+	CodeHighlighter( QTextDocument* document, bool vmt ) : QSyntaxHighlighter( document ), m_vmt( vmt ){}
+	void highlightBlock( const QString& text ) override {
+		const auto paint = [&]( const char* pattern, QColor color, bool bold = false ){
+			QTextCharFormat format;
+			format.setForeground( color );
+			if ( bold )
+				format.setFontWeight( QFont::Bold );
+			for ( auto it = QRegularExpression( pattern ).globalMatch( text ); it.hasNext(); ) {
+				const auto match = it.next();
+				setFormat( match.capturedStart(), match.capturedLength(), format );
+			}
+		};
+		paint( "-?\\b\\d+(\\.\\d+)?\\b", c_colorNumbers );
+		paint( "\"[^\"]*\"", c_colorPath );
+		paint( "[{}\\[\\]]", c_colorBrace, true );
+		paint( "[$%][A-Za-z_][A-Za-z_0-9]*", c_colorKeyLv1 );
+		if ( m_vmt ) // the shader name, and proxy blocks
+			paint( "^\\s*\"?(LightmappedGeneric|VertexLitGeneric|UnlitGeneric|UnlitTwoTexture|WorldVertexTransition|Lightmapped_4WayBlend|Water|Refract|Sprite|SpriteCard|DecalModulate|Modulate|Cable|Eyes|EyeRefract|Teeth|MonitorScreen|WindowImposter|Wireframe|Patch|Proxies|[A-Za-z]+_DX[0-9]+)\"?\\s*$", c_colorShaderName, true );
+		paint( "//.*$", c_colorComment );
+	}
+};
+
+}
+
 class QPlainTextEdit_Shader : public QPlainTextEdit
 {
+	const QStringList* m_words = nullptr; ///< VMT or QC: these complete, not shader syntax
 	QCompleter *m_completer;
 	TexTree m_texTree;
 	LineNumberArea *m_lineNumberArea;
 public:
-	QPlainTextEdit_Shader(){
+	QPlainTextEdit_Shader( const QStringList* words = nullptr ) : m_words( words ){
 		m_completer = new QCompleter( this );
 		m_completer->setWidget( this );
 		m_completer->setCompletionMode( QCompleter::CompletionMode::UnfilteredPopupCompletion );
@@ -1885,7 +1942,10 @@ public:
 		font.setStyleHint( QFont::Monospace );
 		setFont( font );
 		updateTabStopDistance();
-		new ShaderHighlighter( document() );
+		if ( m_words != nullptr )
+			new CodeHighlighter( document(), m_words == &c_vmtWords );
+		else
+			new ShaderHighlighter( document() );
 
 		m_lineNumberArea = new LineNumberArea( this, MemberCaller<QPlainTextEdit_Shader, void(QPaintEvent *), &QPlainTextEdit_Shader::lineNumberAreaPaintEvent>( *this ) );
 		QObject::connect( this, &QPlainTextEdit::blockCountChanged, [this]( int newBlockCount ){ updateLineNumberAreaWidth(); } );
@@ -2173,7 +2233,42 @@ private:
 
 		return m_texTree.find( path );
 	}
+	// the word being typed: letters, digits, _ and a leading $ or %; the cursor selects it
+	QString wordBefore( QTextCursor& cursor ) const {
+		cursor = textCursor();
+		const QString line = cursor.block().text();
+		const int end = cursor.positionInBlock();
+		int start = end;
+		while ( start > 0 && ( line[start - 1].isLetterOrNumber() || line[start - 1] == '_' ) )
+			--start;
+		if ( start > 0 && ( line[start - 1] == '$' || line[start - 1] == '%' ) )
+			--start;
+		cursor.setPosition( cursor.block().position() + start, QTextCursor::KeepAnchor );
+		return line.mid( start, end - start );
+	}
+	void autoCompleteWords(){
+		QTextCursor cursor;
+		const QString word = hasFocus() ? wordBefore( cursor ) : QString();
+		QStringList list;
+		if ( word.size() >= ( word.startsWith( '$' ) || word.startsWith( '%' ) ? 1 : 2 ) )
+			for ( const QString& candidate : *m_words )
+				if ( candidate.startsWith( word, Qt::CaseInsensitive ) && candidate.compare( word, Qt::CaseInsensitive ) != 0 )
+					list.push_back( candidate );
+		if ( list.isEmpty() ) {
+			m_completer->popup()->hide();
+			return;
+		}
+		m_completer->setModel( new QStringListModel( list, m_completer ) );
+		m_completer->popup()->setCurrentIndex( m_completer->completionModel()->index( 0, 0 ) );
+		QRect cr = cursorRect();
+		cr.setWidth( m_completer->popup()->sizeHintForColumn( 0 ) + m_completer->popup()->verticalScrollBar()->sizeHint().width() + 16 );
+		m_completer->complete( cr );
+	}
 	void autoComplete(){
+		if ( m_words != nullptr ) {
+			autoCompleteWords();
+			return;
+		}
 		QTextCursor cursor = textCursor();
 		cursor.movePosition( QTextCursor::MoveOperation::StartOfLine, QTextCursor::MoveMode::KeepAnchor );
 		const QString selectedText = cursor.selectedText();
@@ -2358,6 +2453,13 @@ private:
 		}
 	}
 	void autoCompleteInsert( const QString& str ){
+		if ( m_words != nullptr ) { // the word typed becomes the one picked
+			QTextCursor cursor;
+			wordBefore( cursor );
+			cursor.insertText( str );
+			setTextCursor( cursor );
+			return;
+		}
 		QTextCursor cursor = textCursor();
 		QTextCursor cu = cursor;
 		cu.movePosition( QTextCursor::MoveOperation::PreviousCharacter, QTextCursor::MoveMode::KeepAnchor );
@@ -2465,6 +2567,8 @@ class TextEditor : public QObject
 		hbox->addWidget( m_searchEntry );
 	}
 	void editor_save(){
+		std::error_code error; // a new file's folders (Create Material)
+		std::filesystem::create_directories( std::filesystem::path( m_filename.c_str() ).parent_path(), error );
 		FILE *f = fopen( m_filename.c_str(), "wt" );
 
 		if ( f == nullptr ) {
@@ -2496,6 +2600,7 @@ class TextEditor : public QObject
 		return true;
 	}
 public:
+	void setModified(){ m_textView->document()->setModified( true ); } // a new file: Save is on
 	void DoGtkTextEditor( const char* text, const char* shaderName, const char* filename, const bool editable ){
 		if ( !m_window ) {
 			construct(); // build it the first time we need it
@@ -2512,7 +2617,7 @@ public:
 		m_window->raise();
 		m_window->activateWindow();
 
-		{ // scroll to shader
+		if ( !string_empty( shaderName ) ) { // scroll to shader
 			const QRegularExpression::PatternOptions rxFlags = QRegularExpression::PatternOption::MultilineOption |
 			                                                   QRegularExpression::PatternOption::CaseInsensitiveOption;
 			const QRegularExpression rx( "^\\s*" + QRegularExpression::escape( shaderName ) + "(|:q3map)$", rxFlags );
@@ -2568,6 +2673,18 @@ protected:
 
 static TextEditor g_textEditor;
 
+// a file on disk in the shader editor: its text, or newText while it doesn't exist (Save writes it, making its folders)
+void DoTextFileEditor( const char* filename, const char* newText ){
+	QFile file( filename );
+	const bool exists = file.open( QIODevice::ReadOnly );
+	g_textEditor.DoGtkTextEditor( exists ? file.readAll().constData() : newText, "", filename, true );
+	if ( !exists )
+		g_textEditor.setModified();
+}
+void DoGameInfoEditor(){
+	DoTextFileEditor( StringStream( EnginePath_get(), gamename_get(), "/gameinfo.txt" ), "" );
+}
+
 CopiedString g_TextEditor_editorCommand;
 
 #include "ifilesystem.h"
@@ -2615,4 +2732,259 @@ void DoShaderView( const char *shaderFileName, const char *shaderName, bool exte
 		g_textEditor.DoGtkTextEditor( text, shaderName, pathFull, pathIsDir );
 		free( text );
 	}
+}
+
+// the text editor of shaders and gameinfo.txt, for a VMT or a QC
+QPlainTextEdit* CodeEdit_create( bool vmt ){
+	return new QPlainTextEdit_Shader( vmt ? &c_vmtWords : &c_qcWords );
+}
+
+// File System (Misc menu): what the editor mounted and from where. gameinfo.txt's SearchPaths with the folders each
+// stands for; the mount order (first wins: a file is used from the first place that has it); the merged files, each
+// with where it comes from and a look at text files
+#include <QTabWidget>
+#include <QTreeWidget>
+#include <QHeaderView>
+#include <QSplitter>
+#include <QLabel>
+#include <QFontDatabase>
+#include <QStyle>
+#include <map>
+#include "qe3.h"
+
+namespace
+{
+std::string FileSystem_shortPath( const std::string& path ){ // under the engine folder: relative to it
+	const std::string root = EnginePath_get();
+	return path.starts_with( root ) ? path.substr( root.size() ) : path;
+}
+struct FileSystemChild
+{
+	std::string name;
+	bool directory = false;
+	std::vector<std::string> from; // the archives that have it, in mount order
+};
+// the files and folders right under dir ("" or ending in '/'), from every mounted archive; a VPK lists its files only, so
+// its folders come from the files' paths
+std::map<std::string, FileSystemChild> FileSystem_children( const std::string& dir ){
+	std::map<std::string, FileSystemChild> children;
+	std::vector<std::string> archives;
+	struct Names { std::vector<std::string>* list; void add( const char* name ){ list->emplace_back( name ); } } names{ &archives };
+	GlobalFileSystem().forEachArchive( MemberCaller<Names, void(const char*), &Names::add>( names ), false );
+	for ( const std::string& archiveName : archives ) {
+		Archive* archive = GlobalFileSystem().getArchive( archiveName.c_str(), false );
+		if ( archive == nullptr )
+			continue;
+		class Visitor : public Archive::Visitor
+		{
+		public:
+			std::map<std::string, FileSystemChild>& m_children;
+			const std::string& m_dir, &m_archive;
+			bool m_directories;
+			Visitor( std::map<std::string, FileSystemChild>& children, const std::string& dir, const std::string& archive, bool directories )
+				: m_children( children ), m_dir( dir ), m_archive( archive ), m_directories( directories ){
+			}
+			void visit( const char* name ) override {
+				std::string_view rest( name );
+				if ( rest.size() < m_dir.size() || !string_equal_nocase_n( name, m_dir.c_str(), m_dir.size() ) )
+					return;
+				rest.remove_prefix( m_dir.size() );
+				while ( !rest.empty() && rest.front() == '/' )
+					rest.remove_prefix( 1 );
+				while ( !rest.empty() && rest.back() == '/' )
+					rest.remove_suffix( 1 );
+				if ( rest.empty() )
+					return;
+				const std::size_t slash = rest.find( '/' );
+				const std::string child( rest.substr( 0, slash ) );
+				std::string key = child;
+				for ( char& c : key )
+					c = std::tolower( static_cast<unsigned char>( c ) );
+				FileSystemChild& entry = m_children[key];
+				if ( entry.name.empty() )
+					entry.name = child;
+				entry.directory |= m_directories || slash != std::string_view::npos;
+				if ( entry.from.empty() || entry.from.back() != m_archive )
+					entry.from.push_back( m_archive );
+			}
+		};
+		Visitor files( children, dir, archiveName, false ), dirs( children, dir, archiveName, true );
+		archive->forEachFile( Archive::VisitorFunc( files, Archive::eFiles, 1 ), dir.c_str() );
+		archive->forEachFile( Archive::VisitorFunc( dirs, Archive::eDirectories, 1 ), dir.c_str() );
+	}
+	return children;
+}
+void FileSystem_fill( QTreeWidgetItem* parent, QTreeWidget* tree, const std::string& dir ){
+	std::vector<const FileSystemChild*> sorted;
+	const auto children = FileSystem_children( dir );
+	for ( const auto& [ key, child ] : children )
+		sorted.push_back( &child );
+	std::ranges::stable_sort( sorted, []( const FileSystemChild* a, const FileSystemChild* b ){ return a->directory > b->directory; } );
+	for ( const FileSystemChild* child : sorted ) {
+		auto *item = parent != nullptr ? new QTreeWidgetItem( parent ) : new QTreeWidgetItem( tree );
+		item->setText( 0, QString::fromStdString( child->name ) );
+		item->setData( 0, Qt::UserRole, QString::fromStdString( dir + child->name + ( child->directory ? "/" : "" ) ) );
+		QStringList from;
+		for ( const std::string& archive : child->from )
+			from << QString::fromStdString( FileSystem_shortPath( archive ) );
+		if ( child->directory ) {
+			item->setText( 1, from.size() == 1 ? from.front() : QString( "%1 places" ).arg( from.size() ) );
+			item->setChildIndicatorPolicy( QTreeWidgetItem::ShowIndicator );
+			item->setIcon( 0, tree->style()->standardIcon( QStyle::SP_DirIcon ) );
+		}
+		else {
+			item->setText( 1, from.front() + ( from.size() > 1 ? QString( "  (+%1 overridden)" ).arg( from.size() - 1 ) : "" ) );
+			item->setIcon( 0, tree->style()->standardIcon( QStyle::SP_FileIcon ) );
+		}
+		item->setToolTip( 1, from.join( '\n' ) );
+	}
+}
+}
+
+void DoFileSystemDialog(){
+	auto *dialog = new QDialog( MainFrame_getWindow(), Qt::Dialog | Qt::WindowCloseButtonHint );
+	dialog->setAttribute( Qt::WA_DeleteOnClose );
+	dialog->setWindowTitle( QString( "File System — %1" ).arg( gamename_get() ) );
+	dialog->resize( 1100, 700 );
+	auto *tabs = new QTabWidget;
+	( new QVBoxLayout( dialog ) )->addWidget( tabs );
+
+	{ // gameinfo.txt's search paths
+		auto *tree = new QTreeWidget;
+		tree->setHeaderLabels( { "Key", "gameinfo.txt", "Mounted" } );
+		tree->setRootIsDecorated( true );
+		if ( g_gameInfoSearchPaths.empty() )
+			new QTreeWidgetItem( tree, { "", "no gameinfo.txt SearchPaths read: the game folders are mounted as they are", "" } );
+		std::vector<std::string> archives;
+		struct Names { std::vector<std::string>* list; void add( const char* name ){ list->emplace_back( name ); } } names{ &archives };
+		GlobalFileSystem().forEachArchive( MemberCaller<Names, void(const char*), &Names::add>( names ), true );
+		for ( const GameInfoSearchPath& path : g_gameInfoSearchPaths ) {
+			const bool vpk = string_equal_suffix_nocase( path.value.c_str(), ".vpk" );
+			// a .vpk line: mounted if its folder is (VFS mounts each mounted folder's VPKs), found by its file name
+			std::string vpkMount;
+			if ( vpk ) {
+				std::string stem = path.value.substr( path.value.find_last_of( "|/" ) + 1 );
+				stem.resize( stem.size() - 4 );
+				for ( const std::string& name : archives )
+					for ( const std::string& file : { stem + "_dir.vpk", stem + ".vpk" } )
+						if ( name.size() > file.size() && name[name.size() - file.size() - 1] == '/' && string_equal_suffix_nocase( name.c_str(), file.c_str() ) )
+							vpkMount = name;
+			}
+			const bool mounted = vpk ? !vpkMount.empty() : path.mounted;
+			auto *item = new QTreeWidgetItem( tree, { QString::fromStdString( path.key ), QString::fromStdString( path.value ),
+				vpk ? ( mounted ? "yes, with its folder" : "no (its folder isn't mounted)" )
+				    : path.mounted ? "yes" : path.resolved.empty() ? "nothing there" : "no (not game, mod or platform)" } );
+			if ( !vpkMount.empty() )
+				new QTreeWidgetItem( item, { "", QString::fromStdString( FileSystem_shortPath( vpkMount ) ), "" } );
+			if ( !mounted )
+				for ( int c = 0; c < 3; ++c )
+					item->setForeground( c, tree->palette().color( QPalette::Disabled, QPalette::Text ) );
+			for ( const std::string& folder : path.resolved )
+				new QTreeWidgetItem( item, { "", QString::fromStdString( FileSystem_shortPath( folder ) ),
+					std::filesystem::is_directory( folder ) ? "" : "missing" } );
+			item->setExpanded( path.resolved.size() > 1 );
+		}
+		tree->header()->setSectionResizeMode( 1, QHeaderView::Stretch );
+		tree->resizeColumnToContents( 0 );
+		auto *page = new QWidget;
+		auto *box = new QVBoxLayout( page );
+		box->addWidget( new QLabel( QString( "%1/gameinfo.txt (engine folder: %2)" ).arg( gamename_get(), EnginePath_get() ) ) );
+		box->addWidget( tree );
+		tabs->addTab( page, "GameInfo Search Paths" );
+	}
+	{ // the mount order
+		auto *tree = new QTreeWidget;
+		tree->setHeaderLabels( { "#", "Type", "Path" } );
+		tree->setRootIsDecorated( false );
+		std::vector<std::string> paks, all;
+		struct Names { std::vector<std::string>* list; void add( const char* name ){ list->emplace_back( name ); } } pakNames{ &paks }, allNames{ &all };
+		GlobalFileSystem().forEachArchive( MemberCaller<Names, void(const char*), &Names::add>( pakNames ), true );
+		GlobalFileSystem().forEachArchive( MemberCaller<Names, void(const char*), &Names::add>( allNames ), false );
+		// a VPK's numbered data files (name_000.vpk...) go with its name_dir.vpk
+		const auto part = []( const std::string& name ) -> std::string { // name_dir.vpk for name_NNN.vpk, else ""
+			const std::size_t n = name.size();
+			if ( n < 9 || !string_equal_suffix_nocase( name.c_str(), ".vpk" ) || name[n - 8] != '_'
+			  || !std::isdigit( static_cast<unsigned char>( name[n - 7] ) ) || !std::isdigit( static_cast<unsigned char>( name[n - 6] ) ) || !std::isdigit( static_cast<unsigned char>( name[n - 5] ) ) )
+				return "";
+			return name.substr( 0, n - 8 ) + "_dir.vpk";
+		};
+		std::map<std::string, int> parts;
+		for ( const std::string& name : all )
+			if ( const std::string dir = part( name ); !dir.empty() && std::ranges::find( all, dir ) != all.end() )
+				++parts[dir];
+		int row = 0;
+		for ( const std::string& name : all ) {
+			if ( const std::string dir = part( name ); !dir.empty() && parts.contains( dir ) )
+				continue;
+			const bool pak = std::ranges::find( paks, name ) != paks.end();
+			new QTreeWidgetItem( tree, { QString::number( ++row ),
+				!pak ? "folder" : parts.contains( name ) ? QString( "VPK (+%1 data files)" ).arg( parts[name] ) : "VPK",
+				QString::fromStdString( FileSystem_shortPath( name ) ) } );
+		}
+		tree->resizeColumnToContents( 0 );
+		tree->resizeColumnToContents( 1 );
+		auto *page = new QWidget;
+		auto *box = new QVBoxLayout( page );
+		box->addWidget( new QLabel( "Searched top to bottom: a file comes from the first one that has it." ) );
+		box->addWidget( tree );
+		tabs->addTab( page, QString( "Mount Order (%1)" ).arg( row ) );
+	}
+	{ // the merged files
+		auto *tree = new QTreeWidget;
+		tree->setHeaderLabels( { "Name", "From" } );
+		tree->header()->setSectionResizeMode( 0, QHeaderView::Interactive );
+		tree->setColumnWidth( 0, 300 );
+		FileSystem_fill( nullptr, tree, "" );
+		QObject::connect( tree, &QTreeWidget::itemExpanded, [tree]( QTreeWidgetItem* item ){
+			if ( item->childCount() == 0 ) {
+				QApplication::setOverrideCursor( Qt::WaitCursor );
+				FileSystem_fill( item, tree, item->data( 0, Qt::UserRole ).toString().toStdString() );
+				QApplication::restoreOverrideCursor();
+				if ( item->childCount() == 0 )
+					item->setChildIndicatorPolicy( QTreeWidgetItem::DontShowIndicator );
+			}
+		} );
+		auto *info = new QLabel;
+		info->setTextInteractionFlags( Qt::TextSelectableByMouse );
+		info->setWordWrap( true );
+		auto *text = new QPlainTextEdit;
+		text->setReadOnly( true );
+		text->setFont( QFontDatabase::systemFont( QFontDatabase::FixedFont ) );
+		text->setLineWrapMode( QPlainTextEdit::NoWrap );
+		text->setTabStopDistance( text->fontMetrics().horizontalAdvance( ' ' ) * 4 );
+		QObject::connect( tree, &QTreeWidget::currentItemChanged, [info, text]( QTreeWidgetItem* item ){
+			text->clear();
+			if ( item == nullptr )
+				return info->clear();
+			const std::string path = item->data( 0, Qt::UserRole ).toString().toStdString();
+			QString html = "<b>" + QString::fromStdString( path ).toHtmlEscaped() + "</b><br>" + item->toolTip( 1 ).toHtmlEscaped().replace( '\n', "<br>" );
+			if ( !path.ends_with( '/' ) )
+				if ( ArchiveFile* file = GlobalFileSystem().openFile( path.c_str() ) ) {
+					const std::size_t size = file->size();
+					html += QString( "<br>%1 bytes" ).arg( size );
+					// text files: shown (the first 512 KB)
+					static const char* const c_text[] = { "txt", "vmt", "qc", "res", "cfg", "vcd", "lst", "vmf", "fgd", "rad", "lua", "nut", "manifest", "vdf", "kv", "scr", "rc", "ini", "smd", "dmx", "xml", "json" };
+					const char* ext = path_get_extension( path.c_str() );
+					if ( std::ranges::any_of( c_text, [ext]( const char* e ){ return string_equal_nocase( ext, e ); } ) ) {
+						std::string bytes( std::min<std::size_t>( size, 512 * 1024 ), '\0' );
+						file->getInputStream().read( reinterpret_cast<InputStream::byte_type*>( bytes.data() ), bytes.size() );
+						text->setPlainText( QString::fromUtf8( bytes.data(), int( bytes.size() ) ) );
+					}
+					file->release();
+				}
+			info->setText( html );
+		} );
+		auto *right = new QWidget;
+		auto *box = new QVBoxLayout( right );
+		box->setContentsMargins( 0, 0, 0, 0 );
+		box->addWidget( info );
+		box->addWidget( text, 1 );
+		auto *split = new QSplitter;
+		split->addWidget( tree );
+		split->addWidget( right );
+		split->setStretchFactor( 0, 3 );
+		split->setStretchFactor( 1, 2 );
+		tabs->addTab( split, "Files" );
+	}
+	dialog->show();
 }

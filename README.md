@@ -1,6 +1,17 @@
-![WifeRadiant](.github/splash.png)
+![MesaRadiant](resources/bitmaps/splash.png)
 
-The open-source, cross-platform level editor for idTech, Source Engine, and GoldSrc based games.
+# MesaRadiant
+
+A local fork of [CRadiant / WifeRadiant](https://github.com/erysdren/WifeRadiant), the open-source,
+cross-platform level editor for idTech, Source Engine, and GoldSrc based games, extended for
+**Black Mesa** (Source) VMF maps.
+
+> **About this fork:** the changes listed under [MesaRadiant additions](#mesaradiant-additions) are not
+> from upstream and were written with an AI assistant (Claude). Upstream does not accept AI code (see below),
+> so do not submit them there. This copy is local-only.
+
+The rest of this file, from the Patreon line on, is upstream's README with its lists updated where this fork
+closes an item, and its screenshots replaced by Black Mesa ones (`docs/screenshots`).
 
 Nightly, weekly, and monthly builds can be found [on my Patreon](https://www.patreon.com/c/erysdren).
 
@@ -8,18 +19,134 @@ Nightly, weekly, and monthly builds can be found [on my Patreon](https://www.pat
 
 ## THIS PROJECT IS STILL IN AN EARLY ALPHA STATE!<br/>DO NOT OVERWRITE HAMMER-MADE VMFS WITH THIS!<br/>MAKE BACKUPS!
 
-| ![d1_trainstation_02.vmf](.github/d1_trainstation_02.png) | ![q3dm1sample.map](.github/q3dm1sample.png) |
-|---|---|
-| ![demo_mars_city1.map](.github/demo_mars_city1.png) | ![testchmb_a_00.vmf](.github/testchmb_a_00.png) |
+![bm_c1a0a in MesaRadiant: Game View with dynamic lights; a security guard selected, its keys in the property grid](docs/screenshots/main_window.png)
+
+*Black Mesa's `bm_c1a0a` in Game View with dynamic lights; the selected security guard's keys in the property grid.*
+
+Upstream's screenshots (Half-Life 2, Quake 3, Doom 3, Portal) are in [`.github/`](.github).
 
 ## FAQ
 
 - Q: How do I load an FGD in the editor?
-	- A: FGDs must be placed inside the WifeRadiant gamepack directory, like so: `WifeRadiant/gamepacks/hl2.game/hl2/halflife2.fgd`
+	- A: FGDs must be placed inside the CRadiant gamepack directory, like so: `CRadiant/gamepacks/hl2.game/hl2/halflife2.fgd`
 - Q: How do I load WADs for GoldSrc/Quake games?
-	- A: Unfortunately there is currently no way to manage WADs, WifeRadiant will automatically load any WADs it finds in the game directory, i.e. `Half-Life/valve/halflife.wad`
-- Q: How do I make WifeRadiant a "local" installation?
-	- A: Create an empty folder called "settings" in the WifeRadiant directory and the editor will save settings into there instead.
+	- A: Unfortunately there is currently no way to manage WADs, CRadiant will automatically load any WADs it finds in the game directory, i.e. `Half-Life/valve/halflife.wad`
+- Q: How do I make CRadiant a "local" installation?
+	- A: Create an empty folder called "settings" in the CRadiant directory and the editor will save settings into there instead.
+
+## MesaRadiant additions
+
+### Black Mesa setup
+
+- Gamepack `bms.game` (`gamepacks/bms.game/bms/*.fgd`). Point the game path at the Black Mesa install.
+- Mods: *Preferences → Game → Select mod*: Black Mesa, or **Custom** with any `fs_game` folder (for example `opfor`).
+  The mod's `gameinfo.txt` decides what is mounted.
+- `gameinfo.txt`: SearchPaths are mounted as the game does (`custom/*`, VPKs inside mounted folders), plus `InstancePath`.
+  *Misc → Game Info* edits the file with syntax highlighting.
+- File → Open / Save start in the mod's `mapsrc` folder when it has one, else `maps`.
+- Build menu: compilers run directly, without writing a temporary shell script; the console is shown while building.
+
+### VMF maps
+
+- **Displacements:** loaded, drawn, saved, and edited with tools modelled on Hammer's (paint geometry/alpha, raise/lower, smooth, carve, sew, subdivide, invert alpha).
+- **Visgroups:** become layers, nested; hidden visgroups load hidden; written back as visgroups.
+- **Instances:** `func_instance` maps are drawn in place (with `InstancePath`).
+- **Cordons, cameras, version info** and data the editor does not edit (smoothing groups, other `editor{}` keys) are kept on save.
+- `lightmapscale` is editable in the Surface Inspector.
+- **Groups:** Hammer's groups (`groupid`, world `group{}` blocks) are kept and made: *Edit → Group / Ungroup*
+  (Cmd+Option+G / Cmd+Option+U, Group toolbar), undoable. Clicking a member selects its group;
+  *Edit → Ignore Groups* (Cmd+Option+W) picks single objects.
+
+### Entities in the views
+
+- `angles` rotates every entity; `pitch` and the light_spot / light_environment conventions; Source MDLs drawn with the engine's
+  90° yaw; children follow `parentname`.
+- Sprites for point entities from the FGD (`iconsprite`, `sprite`, env_cubemap, env_sprite, env_lensflare, ...), with alpha.
+- Decals (`infodecal`) and overlays (`info_overlay`) projected on brushes and displacements; overlay corners (uv0–uv3)
+  editable with **V**; outlines when selected.
+- Editor drawings: light_spot inner/outer cones, prop_door_rotating swing, func_useableladder points, path_track / path_corner
+  paths, env_soundscape positions, target lines. Cones, door swing and ladder points are editable with **V** (Escape or V leaves).
+- Models: skins, body groups, `rendercolor`, `modelscale`, NPC `additionalequipment` weapons, the entity's sequence pose
+  (`DefaultAnim` / `sequence`); animation playback (all, or near the camera).
+- prop_ragdoll: lies as in the game from its `angleOverride` (the pose `wc_update_entity` saved, joints from the `.phy`);
+  without one, the model's idle.
+- npc_maker / env_xen_portal: a copy of the NPC it spawns, with its squad name.
+- scripted_sequence: the actor waits in the idle pose; selected, it plays idle → entry → play.
+- logic_choreographed_scene: selected, its SceneFile plays on its actors in the map (poses, faces, look-at, lines heard).
+- Effects: particle systems (`.pcf`, info_particle_system and effect keys), move_rope / keyframe_rope (sag, material),
+  env_beam (incl. lightning), env_steam, env_smokestack, env_fire, env_spritetrail, func_conveyor_bms scrolling.
+  Effects of entities that start on also show in Game View.
+- Materials: `$translucent`, `$alphatest`, `$additive`, `$color`, texture transforms, animated textures, water (refraction, fog, sky reflection; no planar scene mirror), `%tooltexture`.
+- Sky (`skyname`), fog (env_fog_controller) and dynamic light rendering in the 3D view, with shadows (preference, toolbar).
+
+### Entity inspector
+
+- Properties as a list or a property grid (preference); spawnflags on their own tab; key descriptions.
+- Pickers inside the value fields (icons): model, material, sound, particle effect, scene (.vcd), skybox, entity from the
+  camera, angles from a point clicked in 2D; targetname "fix" button (`<classname>_<n>`).
+- Entity I/O: Outputs/Inputs tabs, *Add Output* dialog with output, target (picker), input and delay.
+- Class picker with model thumbnails you can turn with the mouse.
+
+### Windows and browsers
+
+- **Model Browser**, **Material Browser** (texture-panel style grid, preview), **Particle Browser**, **Sound Browser**
+  (play with timer, edit soundscripts as properties or raw), **Skybox Browser** (cubemap preview).
+- **Material editor:** create/edit VMTs with preview; image (TGA, PNG, JPG, PSD...) → VTF conversion. Right-click in Textures: new material.
+- **Model Properties:** skin, body groups, animation with frame number, attachments (axes), collision model, rendercolor,
+  modelscale, with a live preview.
+- **Choreo Scene:** scene list, preview on the map's actors (or a stand-in), Faceposer-style **timeline** (drag events, change
+  their times, double-click a channel to add), event form listing the actor model's sequences for gestures, save to `.vcd`.
+- **Character Manifest:** skins, body groups, bone merge, flex (face) tab, raw text; live preview.
+- **Response Context:** the response system's contexts as one searchable checklist, with the lines they trigger (playable).
+- **Fog settings**, **Filters** (custom filters), **Game Info**, **File System** (*Misc*: what gameinfo.txt mounts, browsable).
+- Export selected brushes to **SMD / QC**, and to **MDL** through `studiomdl` (*Brush → Export Selected to MDL*): QC editor,
+  material and model preview. Paths of vtex, studiomdl, vbsp, vvis and vrad are set in Preferences; their output goes to the console.
+- **Surface Inspector:** UV map preview beside the controls: drag, scale and rotate the texture by its edges and corners,
+  fit edges to the face, wheel zoom, right-drag pan, snap; Escape closes it.
+
+| Choreo Scene: timeline and preview | Character Manifest: skins, body groups, live preview |
+|---|---|
+| ![Choreo Scene](docs/screenshots/choreo_scene.png) | ![Character Manifest](docs/screenshots/character_manifest.png) |
+
+| Model Properties (collision model shown) | Particle Browser | Surface Inspector: UV preview |
+|---|---|---|
+| ![Model Properties](docs/screenshots/model_properties.png) | ![Particle Browser](docs/screenshots/particle_browser.png) | ![Surface Inspector](docs/screenshots/surface_inspector.png) |
+
+| Model Browser: folders and turning model thumbnails | Material Editor: VMT with highlighting, texture preview, vtex import |
+|---|---|
+| ![Model Browser](docs/screenshots/model_browser.png) | ![Material Editor](docs/screenshots/material_editor.png) |
+
+### Tools and views
+
+- Toolbar tools: place decal / overlay / entity on the surface under the camera ray (**Shift+E** for entities, Escape ends),
+  rope track (move_rope then keyframe_rope, chained), path track (path_corner, chained), drop to floor, paint selection with
+  the trigger / nodraw material (set in Preferences).
+- Filters: nodraw, hint, invisible; **Game View** (hides editor-only entities, sprites, helpers and tool brushes).
+- Render toggles (toolbar and *View → Camera*): sky, water, fog, lights, materials, animated models; ranges for light and
+  animation; FPS counter with 30 s average/min/max.
+- Q3Radiant camera controls (preference): mouse look, A/Z/D/C, Ctrl+right drag, adjustable move/turn speed;
+  Shift+click selects (whole func_ group), Shift+Alt+click cycles, Ctrl+Alt+click picks one brush; Alt+U ungroups;
+  Shift+Ctrl+middle click pastes the face's surface (with material); Shift+Ctrl+click selects a face and its material in Textures.
+- Far clip with slider, cubic clip in/out; 2D depth clip around the camera (the selection is always drawn); lock 2D views to the camera.
+- **Physics** (*Entity → Physics*, Physics toolbar): the selected props **Drop** and settle, are **Thrown** where the camera
+  looks, or get a **Push** there; they collide with world and func_detail brushes, displacements and other props, using the
+  model's `.phy` hulls, mass and surface friction. A `prop_ragdoll` falls limp from the pose it shows: a body per `.phy` solid,
+  held at its joints within the joints' angle limits, and lies as its `angleOverride`. Undoable. **Show Collision** (a toggle)
+  draws the selected models' `.phy` hulls, what the props collide with.
+
+  ![Physics: two ragdolls and props after Drop; right, the same with Show Collision](docs/screenshots/physics_ragdoll.png)
+
+  *Left: two `prop_ragdoll`s and props after **Drop**. Right: the same selected, with **Show Collision**.*
+- Show targetnames in 2D; Surface Inspector preview you can drag (with snap).
+- On map load the camera starts 72 units above `info_player_start`, facing its angles.
+- Black Mesa theme, splash, icon and About box. The Edit menu has no macOS dictation, emoji or AutoFill items.
+
+### Fixes
+
+- Brush drag snapping on HiDPI / external displays (moved two grid steps).
+- Ctrl+Tab switches 2D views; typing in the entity class list no longer triggers shortcuts; panel shortcuts (N, O, T, L)
+  focus an open panel instead of closing it.
+- Several crashes (selection callbacks, instances referencing themselves).
 
 ## Compiling
 
@@ -32,7 +159,7 @@ cmake --build build
 ```
 
 A fully prepared copy of the editor will be placed under the `install`
-directory.
+directory (`install/MesaRadiant.<arch>`). sourcepp is pinned at v2026.11.1.
 
 ## Credits
 
@@ -61,17 +188,18 @@ directory.
 | Half-Life 2 | Okay | No displacements, visgroups, and many other limitations. See below. |
 | Vampire: The Masquerade - Bloodlines | Bad | No MDL support. |
 | Portal 2 | Bad | No instances. |
+| Black Mesa | Good (MesaRadiant) | Displacements, visgroups, instances, I/O, decals/overlays, particles, choreo. |
 
 ## Features
 
 ### Can Do
 
 - Load VMF maps
-	- FIXME: Discards Displacements.
-	- FIXME: Discards Visgroups.
+	- ~~FIXME: Discards Displacements.~~ (MesaRadiant)
+	- ~~FIXME: Discards Visgroups.~~ (MesaRadiant)
 	- FIXME: Discards some metadata, like `viewsettings` and `mapversion`.
-	- FIXME: Discards Cordons.
-	- FIXME: Discards Cameras.
+	- ~~FIXME: Discards Cordons.~~ (MesaRadiant: kept as read)
+	- ~~FIXME: Discards Cameras.~~ (MesaRadiant: kept as read)
 	- FIXME: Discards VMF object IDs
 - Save VMF maps
 	- ~~FIXME: Sometimes solids are saved incorrectly and then the map won't compile.~~
@@ -98,6 +226,8 @@ directory.
 	- Supports `custom/*` recursive directory mounting, like Source does
 
 ### Can't Do (yet):
+
+(MesaRadiant does all five below; see [MesaRadiant additions](#mesaradiant-additions).)
 
 - Displacements
 	- Might be a tough challenge to modify Patch support into Displacement support. I was told that [FTEQW](https://github.com/fte-team/fteqw) has code for converting Displacements into Q3-style bezier curves.
@@ -144,13 +274,13 @@ directory.
 - ~~Support Ghoul 2 models (GLA/GLM)~~
 - Add physics sim bakes with [Box3D](https://github.com/erincatto/box3d)
 - ~~Add `func_breakable_surf` hack (also, investigate other entity-specific Hammer hacks)~~
-- Add filter/search to model browser
-- Show model skins
+- ~~Add filter/search to model browser~~ (MesaRadiant)
+- ~~Show model skins~~ (MesaRadiant)
 - Import tb2pov.py tool I made and add a POV-Ray gamepack (why not?)
-- Investigate inverted angles for stuff like `light_spot` and `light_environment`
-- Investigate inverted angles for certain types of Source MDLs (sourcepp issue?)
-- Support `pitch` keyvalue seperate from `angle` and `angles`
-- Support rendering images and `.spr` files as sprites in-editor
+- ~~Investigate inverted angles for stuff like `light_spot` and `light_environment`~~ (MesaRadiant)
+- ~~Investigate inverted angles for certain types of Source MDLs (sourcepp issue?)~~ (MesaRadiant)
+- ~~Support `pitch` keyvalue seperate from `angle` and `angles`~~ (MesaRadiant)
+- ~~Support rendering images and `.spr` files as sprites in-editor~~ (MesaRadiant)
 - ~~Add shader directory exclusion stuff to hide `models` directory~~
 	- ~~Respect `@MaterialExclusion` in FGDs~~
 - ~~Hotspot texturing~~

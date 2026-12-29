@@ -70,13 +70,13 @@ radiant_add_tool(wrmap
 		$<$<BOOL:${WIN32}>:${PROJECT_BINARY_DIR}/wrmap.rc>
 		$<$<BOOL:${WRMAP_WITH_ERICWTOOLS}>:${PROJECT_SOURCE_DIR}/tools/quake3/q3map2/ewt.cpp>
 	DEPENDENCIES
-		wiferadiant-library-l_net
-		wiferadiant-library-filematch
-		wiferadiant-library-ddslib
-		wiferadiant-library-etclib
-		wiferadiant-library-crnlib
-		wiferadiant-library-webplib
-		wiferadiant-library-stb
+		cradiant-library-l_net
+		cradiant-library-filematch
+		cradiant-library-ddslib
+		cradiant-library-etclib
+		cradiant-library-crnlib
+		cradiant-library-webplib
+		cradiant-library-stb
 		pugixml::pugixml
 		sourcepp::vtfpp
 		sourcepp::steampp

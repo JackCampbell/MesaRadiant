@@ -38,6 +38,36 @@
 #include "image.h"
 #include "texmanip.h"
 #include "preferences.h"
+#include "ifilesystem.h"
+#include "iarchive.h"
+#include "itextstream.h"
+#include "string/string.h"
+#include <algorithm>
+#include <string>
+
+// Source sky face: skybox/<name><ft..dn>.vmt names the texture in $basetexture (dn often reuses another face's)
+static Image* sky_faceFromMaterial( const LoadImageCallback& loader, const char* name, const char* suffix ){
+	ArchiveTextFile* file = GlobalFileSystem().openTextFile( StringStream<128>( name, suffix, ".vmt" ) );
+	if ( file == nullptr )
+		return nullptr;
+	std::string text;
+	char buffer[1024];
+	for ( std::size_t size; ( size = file->getInputStream().read( buffer, sizeof( buffer ) ) ) != 0; )
+		text.append( buffer, size );
+	file->release();
+	std::string lower = text;
+	std::transform( lower.begin(), lower.end(), lower.begin(), ::tolower );
+	const auto key = lower.find( "$basetexture" );
+	if ( key == std::string::npos )
+		return nullptr;
+	auto start = lower.find_first_not_of( "\" \t", key + 12 );
+	if ( start == std::string::npos )
+		return nullptr;
+	const auto end = lower.find_first_of( "\"\r\n", start );
+	std::string texture = lower.substr( start, end - start );
+	std::replace( texture.begin(), texture.end(), '\\', '/' );
+	return loader.loadImage( StringStream<128>( "materials/", texture.c_str() ) );
+}
 
 
 
@@ -348,6 +378,10 @@ void qtexture_realise( qtexture_t& texture, const TextureKey& key ){
 			const char *suffixes[] = { "_ft", "_bk", "_up", "_dn", "_rt", "_lf" };
 			for( int i = 0; i < 6; ++i ){
 				images[i] = key.first.loadImage( StringStream<64>( key.second, suffixes[i] ) );
+				if ( images[i] == nullptr ) // Source: skybox/<name>ft, or what skybox/<name>ft.vmt names
+					images[i] = key.first.loadImage( StringStream<64>( key.second, suffixes[i] + 1 ) );
+				if ( images[i] == nullptr )
+					images[i] = sky_faceFromMaterial( key.first, key.second.c_str(), suffixes[i] + 1 );
 			}
 			if( std::ranges::all_of( images, std::identity{} ) ){
 				gl().glGenTextures( 1, &texture.texture_number );

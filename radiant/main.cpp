@@ -19,7 +19,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
-/*! \mainpage WifeRadiant Documentation Index
+/*! \mainpage MesaRadiant Documentation Index
 
    \section intro_sec Introduction
 
@@ -276,7 +276,7 @@ bool check_version(){
 	// make something idiot proof and someone will make better idiots, this may be overkill
 	// let's leave it disabled in debug mode in any case
 	// http://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=431
-#ifndef _DEBUG
+#if 0 //ndef _DEBUG
 	// locate and open RADIANT_MAJOR and RADIANT_MINOR
 	if ( !( check_version_file( StringStream( AppPath_get(), "RADIANT_MAJOR" ), RADIANT_VERSION_MAJOR )
 	     && check_version_file( StringStream( AppPath_get(), "RADIANT_MINOR" ), RADIANT_VERSION_MINOR )
@@ -407,6 +407,10 @@ int main( int argc, char* argv[] ){
 #endif
 
 	glwidget_setDefaultFormat(); // must go before QApplication instantiation
+#ifdef __APPLE__
+	void MacOS_noEditMenuExtras();
+	MacOS_noEditMenuExtras();
+#endif
 
 	// QCoreApplication::setAttribute( Qt::AA_EnableHighDpiScaling );
 	// QGuiApplication::setHighDpiScaleFactorRoundingPolicy( Qt::HighDpiScaleFactorRoundingPolicy::PassThrough );
@@ -415,8 +419,8 @@ int main( int argc, char* argv[] ){
 	QApplication qapplication( argc, argv );
 	setlocale( LC_NUMERIC, "C" );
 	qInstallMessageHandler( qute_messageHandler );
-	QCoreApplication::setOrganizationName( "WifeRadiant" );
-	QCoreApplication::setApplicationName( "WifeRadiant" );
+	QCoreApplication::setOrganizationName( "MesaRadiant" );
+	QCoreApplication::setApplicationName( "MesaRadiant" );
 	QCoreApplication::setApplicationVersion( QT_VERSION_STR );
 
 	GlobalDebugMessageHandler::instance().setHandler( GlobalPopupDebugMessageHandler::instance() );

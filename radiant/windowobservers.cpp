@@ -70,6 +70,9 @@ protected:
 				WindowObservers_OnModifierDown( g_window_observers, c_modifierShift );
 				break;
 			case Qt::Key_Control:
+#ifdef __APPLE__
+			case Qt::Key_Meta: // the Control key (Qt's Control is Command there)
+#endif
 				//globalOutputStream() << "Control PRESSED\n";
 				WindowObservers_OnModifierDown( g_window_observers, c_modifierControl );
 				break;
@@ -88,6 +91,9 @@ protected:
 				WindowObservers_OnModifierUp( g_window_observers, c_modifierShift );
 				break;
 			case Qt::Key_Control:
+#ifdef __APPLE__
+			case Qt::Key_Meta:
+#endif
 				//globalOutputStream() << "Control RELEASED\n";
 				WindowObservers_OnModifierUp( g_window_observers, c_modifierControl );
 				break;

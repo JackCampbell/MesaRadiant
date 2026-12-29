@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<path d="M12 12 H116 M12 116 H116" stroke="#C0C0C0" stroke-width="8" stroke-dasharray="14 8"/>
+<rect x="22" y="40" width="34" height="48" fill="none" stroke="#C0C0C0" stroke-width="8"/>
+<rect x="70" y="52" width="36" height="24" fill="#C0C0C0"/>
+<path d="M64 26 L54 34 H74 Z M64 102 L54 94 H74 Z" fill="#C0C0C0"/>
+</svg>

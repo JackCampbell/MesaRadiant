@@ -167,6 +167,8 @@ void create_filter_toolbar( QToolBar *toolbar ){
 	button = toolbar_append_toggle_button( toolbar, "Caulk\nRightClick: tex Caulk", "f-caulk.png", "FilterCaulk" );
 	handler->m_actions.emplace( button, new CommonFunc_tex( { "caulk" } ) );
 
+	toolbar_append_toggle_button( toolbar, "Nodraw (tools/toolsnodraw faces)", "f-nodraw.png", "FilterNodraw" );
+
 	button = toolbar_append_toggle_button( toolbar, "Clips\nRightClick: toggle tex\n\tplayerClip\n\tweapClip", "f-clip.png", "FilterClips" );
 	handler->m_actions.emplace( button, new CommonFunc_tex( { "clip", "weapclip" } ) );
 

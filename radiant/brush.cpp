@@ -566,3 +566,206 @@ void BrushInstance::transformComponents( const Matrix4& matrix ){
 		}
 	}
 }
+
+
+#include "displacement.h"
+#include "ishaders.h"
+
+// the displacement's surface (vbsp's CCoreDispInfo::GenerateDispSurf), built again when the face, its texture or the
+// dispinfo change
+const Face::DispMesh* Face::displacementMesh() const {
+	if ( m_winding.numpoints != 4 || !isDisplacement() )
+		return nullptr;
+	// while a mirror drags, the stored plane points still have the order from before the swap
+	const PlanePoints& now = m_planeTransformed.planePoints();
+	const PlanePoints planepts = m_planeTransformed.m_reversed ? PlanePoints{ now[2], now[1], now[0] } : now;
+	DispMesh& d = m_disp;
+	bool same = d.extra == m_extra.c_str() && d.size == std::strlen( m_extra.c_str() );
+	if ( same && d.generation != g_dispGeneration )
+		same = d.text == m_extra.c_str();
+	for ( std::size_t k = 0; k < 4 && same; ++k )
+		same = d.corners[k] == m_winding[k].vertex && d.texcoords[k] == m_winding[k].texcoord && ( k == 3 || d.plane[k] == planepts[k] );
+	if ( same ) {
+		d.generation = g_dispGeneration;
+		return d.valid ? &d : nullptr;
+	}
+
+	d = DispMesh{ m_extra.c_str(), std::strlen( m_extra.c_str() ), g_dispGeneration, m_extra.c_str() };
+	for ( std::size_t k = 0; k < 4; ++k ) {
+		d.corners[k] = m_winding[k].vertex;
+		d.texcoords[k] = m_winding[k].texcoord;
+		if ( k < 3 )
+			d.plane[k] = planepts[k];
+	}
+	DispInfo disp;
+	if ( !Disp_read( m_extra.c_str(), planepts.data(), disp ) )
+		return nullptr;
+	const Vector3 normal = m_planeTransformed.plane3().normal();
+	Vector3 c[4];
+	int index[4];
+	if ( !Disp_corners( d.corners, 4, normal, disp.start, c, index ) )
+		return nullptr;
+	Vector2 t[4];
+	for ( int k = 0; k < 4; ++k )
+		t[k] = d.texcoords[index[k]];
+
+	const int n = disp.size();
+	d.points.resize( n * n );
+	d.st.resize( n * n );
+	for ( int k = 0; k < n * n; ++k ) {
+		d.points[k] = Disp_vertex( disp, Disp_base( c, n, k ), normal, k );
+		const float u = float( k / n ) / ( n - 1 ), v = float( k % n ) / ( n - 1 );
+		d.st[k] = ( t[0] + ( t[1] - t[0] ) * u ) * ( 1 - v ) + ( t[3] + ( t[2] - t[3] ) * u ) * v;
+	}
+	// lighting normals from the grid: across the columns by across the rows faces the front
+	d.normals.resize( n * n );
+	for ( int i = 0; i < n; ++i )
+		for ( int j = 0; j < n; ++j ) {
+			const auto p = [&]( int a, int b ){ return d.points[std::clamp( a, 0, n - 1 ) * n + std::clamp( b, 0, n - 1 )]; };
+			const Vector3 g = vector3_cross( p( i, j + 1 ) - p( i, j - 1 ), p( i + 1, j ) - p( i - 1, j ) );
+			d.normals[i * n + j] = vector3_length( g ) > 0 ? vector3_normalised( g ) : normal;
+		}
+	// Disp_triangles winds like the corners, clockwise from the front; turned to Radiant's front if it winds the other way
+	Disp_triangles( n, d.indices );
+	const bool radiantClockwise = vector3_dot( vector3_cross( Vector3( d.corners[1] - d.corners[0] ), Vector3( d.corners[2] - d.corners[1] ) ), normal ) < 0;
+	if ( !radiantClockwise )
+		for ( std::size_t k = 0; k < d.indices.size(); k += 3 )
+			std::swap( d.indices[k + 1], d.indices[k + 2] );
+	for ( std::size_t k = 0; k < d.indices.size(); k += 3 )
+		d.lines.insert( d.lines.end(), { d.indices[k], d.indices[k + 1], d.indices[k + 1], d.indices[k + 2], d.indices[k + 2], d.indices[k] } );
+	// blend layers: 4-way multiblend's y z w, or alphas for a two texture blend
+	d.multiblend = disp.multiblend;
+	if ( disp.multiblend )
+		for ( int layer = 0; layer < 3; ++layer ) {
+			d.layers[layer].resize( n * n );
+			for ( int k = 0; k < n * n; ++k )
+				d.layers[layer][k] = std::clamp( disp.blend[k][layer + 1], 0.f, 1.f );
+		}
+	d.layers[0].resize( n * n );
+	if ( !disp.multiblend )
+		for ( int k = 0; k < n * n; ++k )
+			d.layers[0][k] = std::clamp( disp.alphas[k] / 255, 0.f, 1.f );
+	d.valid = true;
+	return &d;
+}
+
+bool Face::renderDisplacement( RenderStateFlags state ) const {
+	const DispMesh* mesh = displacementMesh();
+	if ( mesh == nullptr )
+		return false;
+	const DispMesh& d = *mesh;
+	gl().glVertexPointer( 3, GL_FLOAT, sizeof( Vector3 ), d.points.data() );
+	if ( state & RENDER_BUMP ) {
+		gl().glNormalPointer( GL_FLOAT, sizeof( Vector3 ), d.normals.data() );
+		gl().glVertexAttribPointer( c_attr_TexCoord0, 2, GL_FLOAT, 0, sizeof( Vector2 ), d.st.data() );
+		const Vector3 tangent = m_winding[0].tangent, bitangent = m_winding[0].bitangent;
+		gl().glVertexAttrib3f( c_attr_Tangent, tangent[0], tangent[1], tangent[2] );
+		gl().glVertexAttrib3f( c_attr_Binormal, bitangent[0], bitangent[1], bitangent[2] );
+		gl().glDrawElements( GL_TRIANGLES, GLsizei( d.indices.size() ), GL_UNSIGNED_INT, d.indices.data() );
+		return true;
+	}
+	if ( state & RENDER_LIGHTING )
+		gl().glNormalPointer( GL_FLOAT, sizeof( Vector3 ), d.normals.data() );
+	if ( state & RENDER_TEXTURE )
+		gl().glTexCoordPointer( 2, GL_FLOAT, sizeof( Vector2 ), d.st.data() );
+
+	IShader* shader = ( state & RENDER_TEXTURE ) && ( state & RENDER_FILL ) ? QERApp_Shader_ForName( m_shader.getShader() ) : nullptr;
+	qtexture_t* first = shader != nullptr ? shader->getBlendLayer( 0 ) : nullptr;
+	if ( first == nullptr || shader->getBlendLayer( 1 ) == nullptr ) {
+		gl().glDrawElements( GL_TRIANGLES, GLsizei( d.indices.size() ), GL_UNSIGNED_INT, d.indices.data() );
+		if ( shader != nullptr )
+			shader->DecRef();
+		return true;
+	}
+	// a blend: the first layer, then each over it by its per vertex amount (4-way: y z w in turn, else alphas)
+	// 4-way: as Lightmapped_4WayBlend's BlendFactor, the layers' luminance taken in
+	// Two texture blends (WorldVertexTransition) match the game: the vertex alpha is interpolated per pixel ($blendmodulatetexture
+	// isn't applied). ponytail: 4-way's luminance term is per vertex with each layer's average colour; Lightmapped_4WayBlend
+	// takes each texel's, through a smoothstep, which this fixed-function pass can't (needs a GLSL program in renderstate.cpp)
+	GLint texture, envMode, matrixMode, blendSrc, blendDst, depthFunc;
+	GLboolean blend, depthMask;
+	GLfloat colour[4];
+	gl().glGetIntegerv( GL_TEXTURE_BINDING_2D, &texture );
+	gl().glGetTexEnviv( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &envMode );
+	gl().glGetIntegerv( GL_MATRIX_MODE, &matrixMode );
+	gl().glGetIntegerv( GL_BLEND_SRC, &blendSrc );
+	gl().glGetIntegerv( GL_BLEND_DST, &blendDst );
+	gl().glGetIntegerv( GL_DEPTH_FUNC, &depthFunc );
+	gl().glGetBooleanv( GL_DEPTH_WRITEMASK, &depthMask );
+	gl().glGetFloatv( GL_CURRENT_COLOR, colour );
+	blend = gl().glIsEnabled( GL_BLEND );
+
+	gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE );
+	gl().glMatrixMode( GL_TEXTURE );
+	const auto drawLayer = [&]( qtexture_t* layerTexture, const float scale[2] ){
+		gl().glBindTexture( GL_TEXTURE_2D, layerTexture->texture_number );
+		gl().glPushMatrix();
+		gl().glScalef( scale[0], scale[1], 1 );
+		gl().glDrawElements( GL_TRIANGLES, GLsizei( d.indices.size() ), GL_UNSIGNED_INT, d.indices.data() );
+		gl().glPopMatrix();
+	};
+	float scale[2] = { 1, 1 };
+	shader->getBlendLayer( 0, scale );
+	gl().glColor4f( colour[0], colour[1], colour[2], 1 );
+	drawLayer( first, scale );
+
+	gl().glEnable( GL_BLEND );
+	gl().glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+	gl().glDepthFunc( GL_LEQUAL );
+	gl().glDepthMask( GL_FALSE );
+	gl().glEnableClientState( GL_COLOR_ARRAY );
+	std::vector<Vector4> colours( d.points.size() );
+	// smoothstep'ed luminance of each layer's average colour; the luminance below a layer follows the blend
+	float lum[4] = { 0, 0, 0, 0 };
+	float params[4][5];
+	for ( int layer = 0; layer < 4; ++layer ) {
+		shader->getBlendLuminance( layer, params[layer] );
+		if ( qtexture_t* t = shader->getBlendLayer( layer ) ) {
+			const float l = t->color[0] * 0.2125f + t->color[1] * 0.7154f + t->color[2] * 0.0721f;
+			const float a = params[layer][0], b = params[layer][1];
+			const float x = b > a ? std::clamp( ( l - a ) / ( b - a ), 0.f, 1.f ) : float( l >= a );
+			lum[layer] = x * x * ( 3 - 2 * x );
+		}
+	}
+	const auto smooth = []( float a, float b, float x ){
+		x = b > a ? std::clamp( ( x - a ) / ( b - a ), 0.f, 1.f ) : float( x >= a );
+		return x * x * ( 3 - 2 * x );
+	};
+	std::vector<float> below( d.points.size(), lum[0] );
+	for ( int layer = 0; layer < ( d.multiblend ? 3 : 1 ); ++layer ) {
+		qtexture_t* layerTexture = shader->getBlendLayer( layer + 1, scale );
+		if ( layerTexture == nullptr || std::ranges::all_of( d.layers[layer], []( float a ){ return a <= 0; } ) )
+			continue;
+		const float* p = params[layer + 1];
+		for ( std::size_t k = 0; k < colours.size(); ++k ) {
+			float a = d.layers[layer][k];
+			if ( d.multiblend ) {
+				const float l = ( 1 - below[k] ) + ( lum[layer + 1] - ( 1 - below[k] ) ) * p[4];
+				a = smooth( p[2], p[3], a * l + a );
+				below[k] += ( lum[layer + 1] - below[k] ) * a;
+			}
+			colours[k] = Vector4( colour[0], colour[1], colour[2], a );
+		}
+		gl().glColorPointer( 4, GL_FLOAT, sizeof( Vector4 ), colours.data() );
+		drawLayer( layerTexture, scale );
+	}
+	gl().glDisableClientState( GL_COLOR_ARRAY );
+	gl().glColor4fv( colour );
+	gl().glDepthMask( depthMask );
+	gl().glDepthFunc( depthFunc );
+	gl().glBlendFunc( blendSrc, blendDst );
+	if ( !blend )
+		gl().glDisable( GL_BLEND );
+	gl().glMatrixMode( matrixMode );
+	gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, envMode );
+	gl().glBindTexture( GL_TEXTURE_2D, texture );
+	shader->DecRef();
+	return true;
+}
+
+void Face::renderDisplacementWire() const {
+	if ( const DispMesh* mesh = displacementMesh() ) {
+		gl().glVertexPointer( 3, GL_FLOAT, sizeof( Vector3 ), mesh->points.data() );
+		gl().glDrawElements( GL_LINES, GLsizei( mesh->lines.size() ), GL_UNSIGNED_INT, mesh->lines.data() );
+	}
+}

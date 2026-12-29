@@ -27,14 +27,17 @@
 //
 
 #include "groupdialog.h"
+#include "mainframe.h"
 
 #include "debugging/debugging.h"
 
 #include <vector>
+#include <algorithm>
 
 #include <QWidget>
 #include <QTabWidget>
 #include <QVBoxLayout>
+#include <QSplitter>
 
 #include "gtkutil/guisettings.h"
 
@@ -77,7 +80,12 @@ GroupDlg::GroupDlg() : m_window( 0 ){
 void GroupDlg::Create( QWidget* parent ){
 	ASSERT_MESSAGE( m_window == 0, "dialog already created" );
 
+#ifdef __APPLE__
+	// a macOS dialog drops behind the main window when that is clicked (a pick in the 3D view); a tool window stays above it
+	m_window = new QWidget( parent, Qt::Tool | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint );
+#else
 	m_window = new QWidget( parent, Qt::Dialog | Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint );
+#endif
 	m_window->setWindowTitle( "Entities" );
 
 //.	window_connect_focus_in_clear_focus_widget( m_window );
@@ -106,11 +114,28 @@ QWidget* GroupDialog_addPage( const char* tabLabel, QWidget* widget, const Strin
 }
 
 
-bool GroupDialog_isShown(){
-	return g_GroupDlg.m_window->isVisible();
+// built into the main window's splitter, a pane dragged or saved shut stays 0 wide when shown: open it again
+static void GroupDialog_uncollapse(){
+	if ( auto *splitter = qobject_cast<QSplitter*>( g_GroupDlg.m_window->parentWidget() ) ) {
+		const int index = splitter->indexOf( g_GroupDlg.m_window );
+		QList<int> sizes = splitter->sizes();
+		if ( index >= 0 && index < sizes.size() && sizes[index] < 50 ) {
+			const int want = 360;
+			const auto widest = std::max_element( sizes.begin(), sizes.end() ); // from the widest pane
+			*widest = std::max( 100, *widest - want );
+			sizes[index] = want;
+			splitter->setSizes( sizes );
+		}
+	}
+}
+
+bool GroupDialog_isShown(){ // a pane squeezed shut counts as hidden, so its toggle opens it
+	return g_GroupDlg.m_window->isVisible() && g_GroupDlg.m_window->width() > 0 && g_GroupDlg.m_window->height() > 0;
 }
 void GroupDialog_setShown( bool shown ){
 	shown ? g_GroupDlg.Show() : g_GroupDlg.Hide();
+	if ( shown )
+		GroupDialog_uncollapse();
 }
 void GroupDialog_ToggleShow(){
 	GroupDialog_setShown( !GroupDialog_isShown() );
@@ -131,14 +156,24 @@ QWidget* GroupDialog_getWindow(){
 }
 void GroupDialog_show(){
 	g_GroupDlg.Show();
+	GroupDialog_uncollapse();
 }
 
 QWidget* GroupDialog_getPage(){
 	return g_GroupDlg.m_pNotebook->currentWidget();
 }
 
+// bring page up without toggling the dialog away
+void GroupDialog_raisePage( QWidget* page ){
+	g_GroupDlg.m_pNotebook->setCurrentWidget( page );
+	GroupDialog_show();
+}
+
 void GroupDialog_showPage( QWidget* page ){
-	if ( GroupDialog_getPage() == page ) {
+	if ( g_pParentWnd != nullptr && !g_pParentWnd->FloatingGroupDialog() ) { // in the main window: a page's key only brings its tab up
+		GroupDialog_raisePage( page );
+	}
+	else if ( GroupDialog_getPage() == page ) {
 		GroupDialog_ToggleShow();
 	}
 	else

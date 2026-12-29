@@ -34,6 +34,7 @@
 #include "iundo.h"
 #include "iselection.h"
 
+#include <QTimer>
 #include <QGridLayout>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -74,6 +75,438 @@
 #include "stream/stringstream.h"
 #include "grid.h"
 #include "textureentry.h"
+#include "igl.h"
+#include "gtkutil/glwidget.h"
+#include "gtkutil/fbo.h"
+#include <QOpenGLWidget>
+#include <QMouseEvent>
+#include <QSplitter>
+#include <memory>
+
+void SurfaceInspector_dragShift( bool start, float du, float dv, bool end );
+// scale and turn around a pivot (the average of these winding points), relative to the press; the pivot stays put
+void SurfaceInspector_uvEdit( bool start, float sx, float sy, float dRotate, const std::vector<int>& pivot, bool snap, bool end );
+// Alt+drag a corner: it goes to these texcoords, the other two pins stay; the face's texture axes solved from the three (skew allowed)
+void SurfaceInspector_uvPin( bool start, int corner, const Vector2& to, const int pins[2], bool end );
+bool g_uvPreviewSnap = true; // the preview's drag lands the shift on multiples of the shift step (the arrows' increment)
+
+// the face the preview shows: the last selected face, or a whole brush's first face that isn't a tool texture
+static Face* UVPreview_face(){
+	Face* face = nullptr;
+	if ( !g_SelectedFaceInstances.empty() )
+		face = &g_SelectedFaceInstances.last().getFace();
+	else
+		Scene_ForEachSelectedBrush_ForEachFace( GlobalSceneGraph(), [&face]( Face& f ){
+			const auto tool = []( const Face& x ){ return string_equal_prefix_nocase( shader_get_textureName( x.GetShader() ), "tools/" ); };
+			if ( f.contributes() && ( face == nullptr || ( tool( *face ) && !tool( f ) ) ) )
+				face = &f;
+		} );
+	return face != nullptr && face->getWinding().numpoints > 2 ? face : nullptr;
+}
+
+// the current face in texture space: its texture tiled, the 0..1 tile edges, and the face's outline with its corners.
+// Drag inside: move the texture. Drag a corner: scale, the corner follows the mouse (Shift: both axes alike);
+// drag an edge: scale across it. Cmd/Ctrl+drag: turn. Click a corner or an edge: it becomes the pivot of scaling and turning
+// (click inside: the face's centre again). Double-click an edge: turn the texture square to it. One undo step per drag.
+class UVPreview : public QOpenGLWidget
+{
+	FBO* m_fbo{};
+	int m_width = 1, m_height = 1;
+	float m_texelsPerPixel[2] = { 0, 0 }; // last paint's: a drag's pixels to shift
+	float m_view[4] = { 0, 1, 0, 1 };     // last paint's u0 u1 v0 v1; kept while scaling or turning, so the corners follow the mouse
+	std::vector<Vector2> m_tc;            // last paint's winding texcoords
+	const Face* m_face = nullptr;
+	std::vector<int> m_pivot;             // winding points; empty: all (the centre)
+	bool m_zoomed = false;                // the wheel's view: m_half around the face's centre plus m_offset, so it follows a moved face
+	Vector2 m_centre{ 0, 0 }, m_offset{ 0, 0 }, m_half{ 1, 1 };
+	enum Grab { eNone, eInside, eVertex, eEdge } m_hover = eNone, m_grab = eNone;
+	int m_hoverIndex = -1, m_grabIndex = -1;
+	enum Mode { eIdle, eMove, eScale, eTurn, ePan, ePin } m_mode = eIdle;
+	int m_pins[2] = { -1, -1 };
+	bool m_uniform = false, m_dragged = false;
+	QPoint m_dragFrom;
+	Vector2 m_pressPivot, m_pressHandle; // texcoords at the press
+
+	QPointF toPx( const Vector2& t ) const {
+		return QPointF( ( t.x() - m_view[0] ) / ( m_view[1] - m_view[0] ) * width(), ( t.y() - m_view[2] ) / ( m_view[3] - m_view[2] ) * height() );
+	}
+	Vector2 toTex( const QPointF& p ) const {
+		return Vector2( m_view[0] + p.x() / std::max( width(), 1 ) * ( m_view[1] - m_view[0] ), m_view[2] + p.y() / std::max( height(), 1 ) * ( m_view[3] - m_view[2] ) );
+	}
+	Vector2 pivotTex( const std::vector<int>& pivot ) const {
+		Vector2 sum( 0, 0 );
+		const std::size_t n = pivot.empty() ? m_tc.size() : pivot.size();
+		for ( std::size_t i = 0; i < n; ++i )
+			sum += m_tc[pivot.empty() ? i : pivot[i]];
+		return sum / float( n );
+	}
+	void hitTest( const QPointF& at, Grab& grab, int& index ) const {
+		grab = eNone, index = -1;
+		if ( m_tc.size() < 3 )
+			return;
+		float best = 7 * 7;
+		for ( std::size_t i = 0; i < m_tc.size(); ++i ) {
+			const QPointF d = toPx( m_tc[i] ) - at;
+			if ( const float d2 = d.x() * d.x() + d.y() * d.y(); d2 < best )
+				best = d2, grab = eVertex, index = i;
+		}
+		if ( grab == eVertex )
+			return;
+		best = 5;
+		for ( std::size_t i = 0; i < m_tc.size(); ++i ) {
+			const QPointF a = toPx( m_tc[i] ), b = toPx( m_tc[( i + 1 ) % m_tc.size()] ), ab = b - a, ap = at - a;
+			const double len2 = QPointF::dotProduct( ab, ab );
+			const double t = len2 > 0 ? std::clamp( QPointF::dotProduct( ap, ab ) / len2, 0.0, 1.0 ) : 0;
+			const QPointF d = a + ab * t - at;
+			if ( const float dist = std::sqrt( d.x() * d.x() + d.y() * d.y() ); dist < best )
+				best = dist, grab = eEdge, index = i;
+		}
+		if ( grab == eNone )
+			grab = eInside;
+	}
+	std::vector<int> grabbed() const {
+		return m_grab == eVertex ? std::vector<int>{ m_grabIndex } : std::vector<int>{ m_grabIndex, int( ( m_grabIndex + 1 ) % m_tc.size() ) };
+	}
+	// the pivot a corner or an edge scales about: the chosen pivot, unless it is the grabbed one; then the point farthest from it
+	std::vector<int> scalePivot() const {
+		const std::vector<int> mine = grabbed();
+		if ( !m_pivot.empty() && m_pivot != mine )
+			return m_pivot;
+		const QPointF from = toPx( pivotTex( mine ) );
+		int far = 0;
+		double farD = -1;
+		for ( std::size_t i = 0; i < m_tc.size(); ++i ) {
+			const QPointF d = toPx( m_tc[i] ) - from;
+			if ( const double d2 = d.x() * d.x() + d.y() * d.y(); d2 > farD )
+				farD = d2, far = i;
+		}
+		return { far };
+	}
+	void setHoverCursor( Grab grab, int index ){
+		if ( grab == eVertex )
+			setCursor( Qt::SizeFDiagCursor );
+		else if ( grab == eEdge ) {
+			const QPointF d = toPx( m_tc[( index + 1 ) % m_tc.size()] ) - toPx( m_tc[index] );
+			setCursor( std::fabs( d.x() ) > std::fabs( d.y() ) ? Qt::SizeVerCursor : Qt::SizeHorCursor );
+		}
+		else
+			setCursor( grab == eInside ? Qt::SizeAllCursor : Qt::ArrowCursor );
+	}
+protected:
+	void mousePressEvent( QMouseEvent* event ) override {
+		if ( event->button() == Qt::RightButton && m_mode == eIdle && !m_tc.empty() ) { // right-drag: pan the view
+			m_mode = ePan;
+			m_dragFrom = event->position().toPoint();
+			m_half = Vector2( ( m_view[1] - m_view[0] ) / 2, ( m_view[3] - m_view[2] ) / 2 );
+			m_pressPivot = Vector2( m_view[0] + m_half.x(), m_view[2] + m_half.y() ); // the view's centre at the press
+			setCursor( Qt::ClosedHandCursor );
+			return;
+		}
+		if ( event->button() != Qt::LeftButton || m_texelsPerPixel[0] == 0 || m_tc.size() < 3 || m_mode != eIdle )
+			return;
+		m_dragFrom = event->position().toPoint();
+		m_dragged = false;
+		hitTest( event->position(), m_grab, m_grabIndex );
+		m_uniform = event->modifiers().testFlag( Qt::ShiftModifier );
+		if ( event->modifiers().testFlag( Qt::AltModifier ) && m_grab == eVertex ) { // pin: this corner moves, its two neighbours stay
+			m_mode = ePin;
+			const int n = m_tc.size();
+			m_pins[0] = ( m_grabIndex + n - 1 ) % n, m_pins[1] = ( m_grabIndex + 1 ) % n;
+			if ( m_pivot.size() == 1 && m_pivot[0] != m_grabIndex && m_pivot[0] != m_pins[1] ) // a chosen pivot corner stays instead of the first
+				m_pins[0] = m_pivot[0];
+			SurfaceInspector_uvPin( true, m_grabIndex, m_tc[m_grabIndex], m_pins, false );
+		}
+		else if ( event->modifiers().testFlag( Qt::ControlModifier ) ) {
+			m_mode = eTurn;
+			m_pressPivot = pivotTex( m_pivot );
+			SurfaceInspector_uvEdit( true, 1, 1, 0, m_pivot, false, false );
+		}
+		else if ( m_grab == eVertex || m_grab == eEdge || m_uniform ) {
+			m_mode = eScale;
+			const std::vector<int> pivot = m_grab == eInside ? m_pivot : scalePivot();
+			m_pressPivot = pivotTex( pivot );
+			m_pressHandle = m_grab == eInside ? toTex( event->position() ) : pivotTex( grabbed() );
+			SurfaceInspector_uvEdit( true, 1, 1, 0, pivot, false, false );
+		}
+		else {
+			m_mode = eMove;
+			SurfaceInspector_dragShift( true, 0, 0, false );
+		}
+	}
+	void mouseMoveEvent( QMouseEvent* event ) override {
+		const QPointF at = event->position();
+		if ( m_mode == eIdle ) {
+			Grab grab;
+			int index;
+			hitTest( at, grab, index );
+			if ( grab != m_hover || index != m_hoverIndex ) {
+				m_hover = grab, m_hoverIndex = index;
+				setHoverCursor( grab, index );
+				update();
+			}
+			return;
+		}
+		const QPoint delta = at.toPoint() - m_dragFrom;
+		if ( m_mode == ePan ) { // the texture follows the mouse
+			const Vector2 mid( m_pressPivot.x() - delta.x() * 2 * m_half.x() / std::max( width(), 1 ), m_pressPivot.y() - delta.y() * 2 * m_half.y() / std::max( height(), 1 ) );
+			m_zoomed = true;
+			m_offset = mid - m_centre;
+			return update();
+		}
+		if ( !m_dragged && delta.manhattanLength() < 3 )
+			return;
+		m_dragged = true;
+		if ( m_mode == ePin )
+			return SurfaceInspector_uvPin( false, m_grabIndex, toTex( at ), m_pins, false );
+		if ( m_mode == eMove ) // the face stays, the texture follows the mouse: its texcoords there go the other way
+			return SurfaceInspector_dragShift( false, -delta.x() * m_texelsPerPixel[0], -delta.y() * m_texelsPerPixel[1], false );
+		if ( m_mode == eTurn ) { // the turn around the pivot since the press, in degrees
+			const QPointF c = toPx( m_pressPivot ), a = QPointF( m_dragFrom ) - c, b = at - c;
+			return SurfaceInspector_uvEdit( false, 1, 1, float( radians_to_degrees( std::atan2( a.x() * b.y() - a.y() * b.x(), a.x() * b.x() + a.y() * b.y() ) ) ), {}, g_uvPreviewSnap, false );
+		}
+		// scale: the handle's texcoords go where the mouse is; the texture's scale goes the other way (more texture on the face: smaller)
+		const Vector2 to = toTex( at ), from = m_pressHandle - m_pressPivot, now = to - m_pressPivot;
+		const auto factor = []( float f ){ return std::max( f, 0.02f ); }; // no flip through the pivot
+		float sx = 1, sy = 1;
+		if ( m_grab == eInside ) // Shift+drag inside: up is bigger, doubling every 150 pixels
+			sx = sy = std::exp2( delta.y() / 150.f );
+		else if ( m_uniform || m_grab == eVertex ) {
+			const QPointF f = toPx( m_pressHandle ) - toPx( m_pressPivot ), n = at - toPx( m_pressPivot );
+			const double f2 = QPointF::dotProduct( f, f );
+			if ( m_uniform && f2 > 1 )
+				sx = sy = 1 / factor( QPointF::dotProduct( n, f ) / f2 );
+			else {
+				if ( std::fabs( from.x() ) > 1e-4f ) sx = 1 / factor( now.x() / from.x() );
+				if ( std::fabs( from.y() ) > 1e-4f ) sy = 1 / factor( now.y() / from.y() );
+			}
+		}
+		else { // an edge: across it only
+			const QPointF e = toPx( m_tc[( m_grabIndex + 1 ) % m_tc.size()] ) - toPx( m_tc[m_grabIndex] );
+			if ( std::fabs( e.x() ) > std::fabs( e.y() ) ) { if ( std::fabs( from.y() ) > 1e-4f ) sy = 1 / factor( now.y() / from.y() ); }
+			else if ( std::fabs( from.x() ) > 1e-4f ) sx = 1 / factor( now.x() / from.x() );
+		}
+		SurfaceInspector_uvEdit( false, sx, sy, 0, {}, g_uvPreviewSnap, false );
+	}
+	void mouseReleaseEvent( QMouseEvent* event ) override {
+		if ( event->button() == Qt::RightButton && m_mode == ePan ) {
+			m_mode = eIdle;
+			return setHoverCursor( m_hover, m_hoverIndex );
+		}
+		if ( event->button() != Qt::LeftButton || m_mode == eIdle || m_mode == ePan )
+			return;
+		if ( m_mode == eMove )
+			SurfaceInspector_dragShift( false, 0, 0, true );
+		else if ( m_mode == ePin )
+			SurfaceInspector_uvPin( false, 0, {}, m_pins, true );
+		else
+			SurfaceInspector_uvEdit( false, 1, 1, 0, {}, false, true );
+		if ( !m_dragged && m_mode != eTurn ) { // a click: a corner or an edge becomes the pivot, inside: the centre
+			m_pivot = m_grab == eVertex || m_grab == eEdge ? grabbed() : std::vector<int>{};
+		}
+		m_mode = eIdle;
+		update();
+	}
+	void mouseDoubleClickEvent( QMouseEvent* event ) override {
+		Grab grab;
+		int index;
+		hitTest( event->position(), grab, index );
+		if ( grab != eEdge && grab != eVertex ) { // inside or out: back to the whole face
+			m_zoomed = false;
+			return update();
+		}
+		if ( grab != eEdge || m_face == nullptr )
+			return;
+		// the edge in world units along the texture axes (texels times scale: the turn is in the face's plane, so unequal scales
+		// would skew a texel angle); turn by its angle one way, keep whichever way left it level
+		const auto edge = [this, index](){
+			const Winding& w = m_face->getWinding();
+			const auto& a = w[index].texcoord, & b = w[( index + 1 ) % w.numpoints].texcoord;
+			TextureProjection p;
+			m_face->GetTexdef( p );
+			return Vector2( ( b[0] - a[0] ) * m_face->getShader().width() * p.m_texdef.scale[0], ( b[1] - a[1] ) * m_face->getShader().height() * p.m_texdef.scale[1] );
+		};
+		const Vector2 e = edge();
+		const float angle = radians_to_degrees( std::atan2( e.y(), e.x() ) );
+		const std::vector<int> pivot{ index, int( ( index + 1 ) % m_tc.size() ) };
+		SurfaceInspector_uvEdit( true, 1, 1, 0, pivot, false, false );
+		SurfaceInspector_uvEdit( false, 1, 1, angle, {}, false, false );
+		if ( std::fabs( edge().y() ) > std::fabs( e.y() ) * 0.01f + 1e-3f )
+			SurfaceInspector_uvEdit( false, 1, 1, -angle, {}, false, false );
+		SurfaceInspector_uvEdit( false, 1, 1, 0, {}, false, true );
+		m_pivot = pivot;
+		m_mode = eIdle;
+	}
+	void wheelEvent( QWheelEvent* event ) override { // zoom about the point under the mouse
+		event->accept();
+		if ( m_tc.empty() || m_mode != eIdle )
+			return;
+		const Vector2 c = toTex( event->position() );
+		const float f = std::pow( 1.0015f, -float( event->angleDelta().y() ) );
+		const float halfU = std::clamp( ( m_view[1] - m_view[0] ) / 2 * f, 0.005f, 64.f ), halfV = halfU * ( m_view[3] - m_view[2] ) / ( m_view[1] - m_view[0] );
+		const float k = halfU / ( ( m_view[1] - m_view[0] ) / 2 );
+		const Vector2 mid( c.x() + ( ( m_view[0] + m_view[1] ) / 2 - c.x() ) * k, c.y() + ( ( m_view[2] + m_view[3] ) / 2 - c.y() ) * k );
+		m_zoomed = true;
+		m_half = Vector2( halfU, halfV );
+		m_offset = mid - m_centre;
+		update();
+	}
+	void leaveEvent( QEvent* ) override {
+		m_hover = eNone, m_hoverIndex = -1;
+		update();
+	}
+public:
+	UVPreview(){
+		setMouseTracking( true );
+	}
+	~UVPreview() override {
+		delete m_fbo;
+		glwidget_context_destroyed();
+	}
+protected:
+	void initializeGL() override {
+		glwidget_context_created( *this );
+	}
+	void resizeGL( int w, int h ) override {
+		m_width = std::max( 1, int( w * devicePixelRatioF() ) );
+		m_height = std::max( 1, int( h * devicePixelRatioF() ) );
+		delete m_fbo;
+		m_fbo = new FBO( m_width, m_height, false, 0 );
+	}
+	void paintGL() override {
+		if ( !ScreenUpdates_Enabled() || !m_fbo->bind() )
+			return;
+		gl().glViewport( 0, 0, m_width, m_height );
+		gl().glClearColor( 0.15f, 0.15f, 0.15f, 0 );
+		gl().glClear( GL_COLOR_BUFFER_BIT );
+		const Face* face = UVPreview_face();
+		if ( face != m_face || ( face != nullptr && face->getWinding().numpoints != m_tc.size() ) )
+			m_pivot.clear(), m_zoomed = false; // another face: the centre again, the whole face
+		m_face = face;
+		m_tc.clear();
+		if ( face != nullptr ) {
+			const Winding& winding = face->getWinding();
+			for ( std::size_t i = 0; i < winding.numpoints; ++i )
+				m_tc.emplace_back( winding[i].texcoord[0], winding[i].texcoord[1] );
+			if ( m_mode != eScale && m_mode != eTurn && m_mode != ePin ) {
+				Vector2 mins( 1e9f, 1e9f ), maxs( -1e9f, -1e9f );
+				for ( const Vector2& t : m_tc )
+					for ( int k = 0; k < 2; ++k ) {
+						mins[k] = std::min( mins[k], t[k] );
+						maxs[k] = std::max( maxs[k], t[k] );
+					}
+				// the face plus a margin, square texels: the shorter side grows
+				Vector2 centre( ( mins[0] + maxs[0] ) / 2, ( mins[1] + maxs[1] ) / 2 );
+				const float texAspect = float( face->getShader().width() ) / float( std::max<std::size_t>( face->getShader().height(), 1 ) );
+				float halfU = std::max( ( maxs[0] - mins[0] ) * 0.6f, 0.05f ), halfV = std::max( ( maxs[1] - mins[1] ) * 0.6f, 0.05f );
+				const float viewAspect = float( m_width ) / m_height;
+				if ( halfU * texAspect / halfV < viewAspect )
+					halfU = halfV * viewAspect / texAspect;
+				else
+					halfV = halfU * texAspect / viewAspect;
+				m_centre = centre;
+				if ( m_zoomed ) // its width kept, its height from the widget's shape: resizing never stretches it
+					centre += m_offset, halfU = m_half.x(), halfV = halfU * texAspect / viewAspect, m_half.y() = halfV;
+				m_view[0] = centre[0] - halfU, m_view[1] = centre[0] + halfU, m_view[2] = centre[1] - halfV, m_view[3] = centre[1] + halfV;
+			}
+			const float u0 = m_view[0], u1 = m_view[1], v0 = m_view[2], v1 = m_view[3];
+			m_texelsPerPixel[0] = ( u1 - u0 ) * face->getShader().width() / std::max( width(), 1 );
+			m_texelsPerPixel[1] = ( v1 - v0 ) * face->getShader().height() / std::max( height(), 1 );
+
+			gl().glMatrixMode( GL_PROJECTION );
+			gl().glLoadIdentity();
+			gl().glOrtho( u0, u1, v1, v0, -1, 1 ); // v grows downward, as the texture's rows
+			gl().glMatrixMode( GL_MODELVIEW );
+			gl().glLoadIdentity();
+			gl().glDisable( GL_DEPTH_TEST );
+			gl().glDisable( GL_CULL_FACE );
+			gl().glDisable( GL_LIGHTING );
+			gl().glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+
+			gl().glEnable( GL_TEXTURE_2D );
+			gl().glBindTexture( GL_TEXTURE_2D, face->getShader().state()->getTexture().texture_number );
+			gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT );
+			gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT );
+			gl().glColor4f( 1, 1, 1, 1 );
+			gl().glBegin( GL_QUADS );
+			gl().glTexCoord2f( u0, v0 ); gl().glVertex2f( u0, v0 );
+			gl().glTexCoord2f( u1, v0 ); gl().glVertex2f( u1, v0 );
+			gl().glTexCoord2f( u1, v1 ); gl().glVertex2f( u1, v1 );
+			gl().glTexCoord2f( u0, v1 ); gl().glVertex2f( u0, v1 );
+			gl().glEnd();
+			gl().glDisable( GL_TEXTURE_2D );
+			gl().glBindTexture( GL_TEXTURE_2D, 0 );
+
+			gl().glEnable( GL_BLEND );
+			gl().glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+			gl().glColor4f( 0, 0, 0, 0.35f ); // tile edges
+			gl().glBegin( GL_LINES );
+			for ( float u = std::floor( u0 ); u <= u1; ++u ) { gl().glVertex2f( u, v0 ); gl().glVertex2f( u, v1 ); }
+			for ( float v = std::floor( v0 ); v <= v1; ++v ) { gl().glVertex2f( u0, v ); gl().glVertex2f( u1, v ); }
+			gl().glEnd();
+			if ( g_uvPreviewSnap ) { // the pins' snap grid: the shift step, when it divides a tile into a readable few
+				const float du = g_si_globals.shift[0] / face->getShader().width(), dv = g_si_globals.shift[1] / face->getShader().height();
+				if ( du > 0 && dv > 0 && ( u1 - u0 ) / du < 200 && ( v1 - v0 ) / dv < 200 ) {
+					gl().glColor4f( 0, 0, 0, 0.15f );
+					gl().glBegin( GL_LINES );
+					for ( float u = std::floor( u0 / du ) * du; u <= u1; u += du ) { gl().glVertex2f( u, v0 ); gl().glVertex2f( u, v1 ); }
+					for ( float v = std::floor( v0 / dv ) * dv; v <= v1; v += dv ) { gl().glVertex2f( u0, v ); gl().glVertex2f( u1, v ); }
+					gl().glEnd();
+				}
+			}
+			gl().glDisable( GL_BLEND );
+			const float dpr = devicePixelRatioF();
+			gl().glLineWidth( 2 * dpr );
+			gl().glColor4f( 1, 0.8f, 0, 1 ); // the face
+			gl().glBegin( GL_LINE_LOOP );
+			for ( const Vector2& t : m_tc )
+				gl().glVertex2f( t.x(), t.y() );
+			gl().glEnd();
+			const int active = m_mode == eIdle ? ( m_hover == eEdge ? m_hoverIndex : -1 ) : ( m_grab == eEdge ? m_grabIndex : -1 );
+			const bool pivotEdge = m_pivot.size() == 2;
+			for ( int i = 0; i < int( m_tc.size() ); ++i ) // the hovered or grabbed edge, and the pivot edge
+				if ( i == active || ( pivotEdge && i == m_pivot[0] ) ) {
+					gl().glLineWidth( 4 * dpr );
+					gl().glColor4f( i == active ? 1.f : 0.2f, i == active ? 1.f : 0.9f, i == active ? 1.f : 1.f, 1 );
+					gl().glBegin( GL_LINES );
+					gl().glVertex2f( m_tc[i].x(), m_tc[i].y() );
+					gl().glVertex2f( m_tc[( i + 1 ) % m_tc.size()].x(), m_tc[( i + 1 ) % m_tc.size()].y() );
+					gl().glEnd();
+				}
+			gl().glPointSize( 7 * dpr ); // the corners: white, hovered/grabbed bigger, the pivot corner cyan
+			gl().glBegin( GL_POINTS );
+			const int hot = m_mode == eIdle ? ( m_hover == eVertex ? m_hoverIndex : -1 ) : ( m_grab == eVertex ? m_grabIndex : -1 );
+			for ( int i = 0; i < int( m_tc.size() ); ++i )
+				if ( i != hot ) {
+					const bool isPivot = ( m_pivot.size() == 1 && m_pivot[0] == i ) || ( m_mode == ePin && ( m_pins[0] == i || m_pins[1] == i ) );
+					gl().glColor4f( isPivot ? 0.2f : 1.f, isPivot ? 0.9f : 1.f, 1, 1 );
+					gl().glVertex2f( m_tc[i].x(), m_tc[i].y() );
+				}
+			gl().glEnd();
+			if ( hot >= 0 ) {
+				gl().glPointSize( 11 * dpr );
+				gl().glColor4f( 1, 0.3f, 0.2f, 1 );
+				gl().glBegin( GL_POINTS );
+				gl().glVertex2f( m_tc[hot].x(), m_tc[hot].y() );
+				gl().glEnd();
+			}
+			{ // the pivot: a small cross
+				const Vector2 p = pivotTex( m_pivot );
+				const float du = 6 * ( u1 - u0 ) / std::max( width(), 1 ), dv = 6 * ( v1 - v0 ) / std::max( height(), 1 );
+				gl().glLineWidth( 2 * dpr );
+				gl().glColor4f( 0.2f, 0.9f, 1, 1 );
+				gl().glBegin( GL_LINES );
+				gl().glVertex2f( p.x() - du, p.y() ); gl().glVertex2f( p.x() + du, p.y() );
+				gl().glVertex2f( p.x(), p.y() - dv ); gl().glVertex2f( p.x(), p.y() + dv );
+				gl().glEnd();
+			}
+			gl().glPointSize( 1 );
+			gl().glLineWidth( 1 );
+			gl().glColor4f( 1, 1, 1, 1 );
+		}
+		m_fbo->blit();
+		m_fbo->release();
+	}
+};
 
 
 class Increment
@@ -102,6 +535,9 @@ class SurfaceInspector : public Dialog
 	void BuildDialog() override;
 
 	NonModalEntry *m_textureEntry;
+	QLabel *m_materialInfo = nullptr; // Source: the material's shader and $surfaceprop
+	UVPreview *m_uvPreview{};
+	QLineEdit *m_uAxis{}, *m_vAxis{}; // the UV matrix (Valve220)
 
 	IdleDraw m_idleDraw;
 
@@ -225,8 +661,17 @@ void SurfaceInspector_updateSelection(){
 	SurfaceInspector_queueDraw();
 }
 
+void SelectedFaces_copyTexture();
+// as Q3Radiant: selecting a face (Ctrl / Shift+Ctrl click) makes its material and surface values the current ones
+// (Textures panel, and what Shift+Ctrl+middle click paints); once per batch of selection changes
 void SurfaceInspector_SelectionChanged( const Selectable& selectable ){
 	SurfaceInspector_updateSelection();
+	static bool queued = false;
+	if ( selectable.isSelected() && !g_SelectedFaceInstances.empty() && !std::exchange( queued, true ) )
+		QTimer::singleShot( 0, []{
+			queued = false;
+			SelectedFaces_copyTexture();
+		} );
 }
 
 void SurfaceInspector_SetCurrent_FromSelected(){
@@ -365,6 +810,7 @@ enum EProjectTexture
 	eProjectAxial = 0,
 	eProjectOrtho = 1,
 	eProjectCam = 2,
+	eProjectFace = 3,
 };
 
 void SurfaceInspector_ProjectTexture( EProjectTexture type, bool isGuiClick ){
@@ -387,7 +833,7 @@ void SurfaceInspector_ProjectTexture( EProjectTexture type, bool isGuiClick ){
 		texdef.scale[0] = texdef.scale[1] = Texdef_getDefaultTextureScale();
 	}
 
-	const auto str = StringStream<32>( "textureProject", ( type == eProjectAxial? "Axial" : type == eProjectOrtho? "Ortho" : "Cam" ) );
+	const auto str = StringStream<32>( "textureProject", ( type == eProjectAxial? "Axial" : type == eProjectOrtho? "Ortho" : type == eProjectFace? "Face" : "Cam" ) );
 	UndoableCommand undo( str );
 
 	Vector3 direction;
@@ -396,6 +842,10 @@ void SurfaceInspector_ProjectTexture( EProjectTexture type, bool isGuiClick ){
 	{
 	case eProjectAxial:
 		return Select_ProjectTexture( texdef, 0 );
+	case eProjectFace:
+		if ( GlobalSelectionSystem().Mode() != SelectionSystem::eComponent )
+			Scene_BrushProjectTextureFace_Selected( GlobalSceneGraph(), texdef, false );
+		return Scene_BrushProjectTextureFace_Selected( GlobalSceneGraph(), texdef, true );
 	case eProjectOrtho:
 		direction = g_vector3_axes[GlobalXYWnd_getCurrentViewType()];
 		break;
@@ -416,6 +866,9 @@ void SurfaceInspector_ProjectTexture_eProjectOrtho(){
 }
 void SurfaceInspector_ProjectTexture_eProjectCam(){
 	SurfaceInspector_ProjectTexture( eProjectCam, false );
+}
+void SurfaceInspector_ProjectTexture_eProjectFace(){
+	SurfaceInspector_ProjectTexture( eProjectFace, false );
 }
 
 void SurfaceInspector_ResetTexture(){
@@ -624,6 +1077,8 @@ protected:
 			    || keyEvent->key() == Qt::Key_PageUp
 			    || keyEvent->key() == Qt::Key_PageDown ) )
 			){
+				if ( keyEvent->key() == Qt::Key_Escape && event->type() == QEvent::KeyPress )
+					static_cast<QWidget*>( obj )->hide(); // Escape closes the inspector
 				event->accept();
 				return true;
 			}
@@ -658,7 +1113,19 @@ void SurfaceInspector::BuildDialog(){
 //.	window_connect_focus_in_clear_focus_widget( window );
 
 	{
-		auto *vbox = new QVBoxLayout( GetWidget() );
+		auto *split = new QSplitter( Qt::Horizontal );
+		( new QHBoxLayout( GetWidget() ) )->addWidget( split );
+		auto *left = new QWidget, *right = new QWidget;
+		split->addWidget( left );
+		split->addWidget( right );
+		split->setStretchFactor( 0, 0 );
+		split->setStretchFactor( 1, 1 );
+		split->setChildrenCollapsible( false );
+		g_guiSettings.addSplitter( split, "SurfaceInspector/split", { 360, 360 } );
+		auto *vbox = new QVBoxLayout( left );
+		vbox->setContentsMargins( 0, 0, 0, 0 );
+		auto *previewBox = new QVBoxLayout( right );
+		previewBox->setContentsMargins( 0, 0, 0, 0 );
 		{
 			auto *form = new QFormLayout;
 			vbox->addLayout( form );
@@ -666,6 +1133,53 @@ void SurfaceInspector::BuildDialog(){
 				m_textureEntry = new NonModalEntry( ApplyShaderCaller( *this ), UpdateCaller( *this ) );
 				GlobalTextureEntryCompletion::instance().connect( m_textureEntry );
 				form->addRow( "Texture", m_textureEntry );
+				form->addRow( "Material", m_materialInfo = new QLabel );
+			}
+			{
+				m_uvPreview = new UVPreview;
+				m_uvPreview->setMinimumSize( 240, 160 );
+				previewBox->addWidget( m_uvPreview, 1 );
+				m_uvPreview->setToolTip( "Drag inside: move the texture\nDrag a corner: scale it, the corner follows (Shift: both axes alike)\nDrag an edge: scale across it\n"
+				                         "Shift+drag inside: scale (up: bigger)\nCmd/Ctrl+drag: turn it\nClick a corner or an edge: scale and turn about it (inside: the centre)\n"
+				                         "Double-click an edge: turn the texture square to it\n"
+				                         "Alt+drag a corner: pin it on the texture, its neighbours stay (a picked corner stays instead of one); skews if it must\n"
+				                         "Wheel: zoom at the mouse; right-drag: pan; double-click inside: the whole face again" );
+				auto *snap = new QCheckBox( "Snap the drag to the shift / rotate step" );
+				snap->setChecked( g_uvPreviewSnap );
+				QObject::connect( snap, &QCheckBox::toggled, []( bool on ){ g_uvPreviewSnap = on; } );
+				previewBox->addWidget( snap );
+				// the face's texture axes as the VMF has them (Valve220): set exactly, on every selected face
+				if ( g_bp_globals.m_texdefTypeId == TEXDEFTYPEID_VALVE ) {
+					m_uAxis = new QLineEdit;
+					m_vAxis = new QLineEdit;
+					const QString tip( "[x y z shift] scale, as the VMF's uaxis / vaxis.\nEnter: set it on the selected faces (Ctrl+Shift+click in the camera)" );
+					m_uAxis->setToolTip( tip );
+					m_vAxis->setToolTip( tip );
+					const auto apply = [this](){
+						float u[5], v[5];
+						if ( std::sscanf( m_uAxis->text().toLatin1().constData(), " [ %f %f %f %f ] %f", &u[0], &u[1], &u[2], &u[3], &u[4] ) != 5
+						  || std::sscanf( m_vAxis->text().toLatin1().constData(), " [ %f %f %f %f ] %f", &v[0], &v[1], &v[2], &v[3], &v[4] ) != 5
+						  || u[4] == 0 || v[4] == 0 ) {
+							globalWarningStream() << "UV matrix: write it as [x y z shift] scale, scale not 0\n";
+							return Update();
+						}
+						if ( vector3_length( vector3_cross( Vector3( u[0], u[1], u[2] ), Vector3( v[0], v[1], v[2] ) ) ) < 1e-3f ) {
+							globalWarningStream() << "UV matrix: the U and V axes are parallel (or zero): the texture would be a line\n";
+							return Update();
+						}
+						// faces only: one matrix for every face of a whole brush would smear the texture on all but one
+						if ( g_SelectedFaceInstances.empty() ) {
+							globalWarningStream() << "UV matrix: select the faces it is for (Ctrl+Shift+click in the camera)\n";
+							return Update();
+						}
+						UndoableCommand undo( "textureProjectionSetSelected -uvMatrix" );
+						Scene_BrushSetUVMatrix_Selected( GlobalSceneGraph(), u, v, true );
+					};
+					QObject::connect( m_uAxis, &QLineEdit::returnPressed, apply );
+					QObject::connect( m_vAxis, &QLineEdit::returnPressed, apply );
+					form->addRow( "U axis", m_uAxis );
+					form->addRow( "V axis", m_vAxis );
+				}
 			}
 		}
 		{
@@ -733,8 +1247,9 @@ void SurfaceInspector::BuildDialog(){
 				}
 				if ( string_equal( g_pGameDescription->getKeyValue( "no_lightmapscale" ), "0" ) )
 				{
-					auto *spin = new NonModalSpinner( -8192, 8192, 16, 0, 4 );
+					auto *spin = new NonModalSpinner( 1, 8192, 16, 0, 4 ); // world units per luxel: vbsp needs 1 or more
 					spin->setCallbacks( ApplyTexdef_LightmapScaleCaller( *this ), UpdateCaller( *this ) );
+					spin->setToolTip( "Lightmap grid: world units per lightmap pixel (luxel). Smaller is sharper shadows, bigger is cheaper. Default 16" );
 					m_lightmapscaleIncrement.m_spin = spin;
 					adder.addRow( new SpinBoxLabel( "Lightmap Scale", spin ), spin );
 				}
@@ -849,6 +1364,13 @@ void SurfaceInspector::BuildDialog(){
 				QObject::connect( b, &QAbstractButton::clicked, [](){ SurfaceInspector_ProjectTexture( eProjectCam, true ); } );
 			}
 			{
+				auto *b = new QPushButton( "Face" );
+				b->setMinimumWidth( 10 );
+				b->setToolTip( "Align to face: each face along its own normal, the texture flat on it (no skew on sloped faces)" );
+				grid->addWidget( b, 3, 3 );
+				QObject::connect( b, &QAbstractButton::clicked, [](){ SurfaceInspector_ProjectTexture( eProjectFace, true ); } );
+			}
+			{
 				grid->addWidget( new QLabel( "Patch:" ), 3, 0 );
 			}
 			{
@@ -859,7 +1381,7 @@ void SurfaceInspector::BuildDialog(){
 			}
 
 			if ( string_equal( g_pGameDescription->getKeyValue( "no_patch_tesselation" ), "0" ) ){
-				grid->addWidget( patch_tesselation_create(), 3, 2, 1, 2 );
+				grid->addWidget( patch_tesselation_create(), 4, 1, 1, 3 ); // row 3 has the Face button
 			}
 		}
 		if ( !string_empty( g_pGameDescription->getKeyValue( "si_flags" ) ) )
@@ -950,6 +1472,7 @@ void SurfaceInspector::BuildDialog(){
 			}
 		}
 		vbox->addStretch( 1 );
+		left->setMinimumWidth( left->sizeHint().width() ); // the controls never squeezed: the preview gives way
 	}
 }
 
@@ -965,6 +1488,8 @@ void SurfaceInspector::BuildDialog(){
 
 void SurfaceInspector::Update(){
 	const char * name = SurfaceInspector_GetSelectedShader();
+	if ( m_uvPreview != nullptr )
+		m_uvPreview->update();
 
 	if ( shader_is_texture( name ) ) {
 		m_textureEntry->setText( shader_get_textureName( name ) );
@@ -972,6 +1497,24 @@ void SurfaceInspector::Update(){
 	else
 	{
 		m_textureEntry->clear();
+	}
+	if ( m_materialInfo != nullptr ) {
+		IShader* shader = GlobalShaderSystem().getShaderForName( name );
+		const char* surface = shader->getMaterialInfo( "$surfaceprop" );
+		m_materialInfo->setText( QString( shader->getMaterialInfo( "shader" ) ) + ( string_empty( surface ) ? "" : QString( "  ·  surface: " ) + surface ) );
+		shader->DecRef();
+	}
+
+	if ( m_uAxis != nullptr && !s_patch_mode ) {
+		const TextureProjection& p = SurfaceInspector_GetSelectedTexdef();
+		const auto axis = []( const Vector3& a, float shift, float scale ){
+			const auto n = []( float x ){ return QString::number( std::fabs( x ) < 1e-5f ? 0.f : x, 'g', 6 ); }; // no 1e-07 noise
+			return QString( "[%1 %2 %3 %4] %5" ).arg( n( a.x() ), n( a.y() ), n( a.z() ), n( shift ), n( scale ) );
+		};
+		if ( !m_uAxis->hasFocus() )
+			m_uAxis->setText( axis( p.m_basis_s, p.m_texdef.shift[0], p.m_texdef.scale[0] ) );
+		if ( !m_vAxis->hasFocus() )
+			m_vAxis->setText( axis( p.m_basis_t, p.m_texdef.shift[1], p.m_texdef.scale[1] ) );
 	}
 
 	texdef_t shiftScaleRotate;
@@ -1074,6 +1617,171 @@ void SurfaceInspector::ApplyTexdef(){
 	Select_SetTexdef( projection );
 }
 #endif
+// the UV preview's drag: shifts from where it started, as the shift fields would, one undo step
+void SurfaceInspector_dragShift( bool start, float du, float dv, bool end ){
+	static std::unique_ptr<UndoableCommand> undo;
+	static float from[2];
+	SurfaceInspector& inspector = getSurfaceInspector();
+	if ( start ) {
+		from[0] = inspector.m_hshiftIncrement.m_spin->value();
+		from[1] = inspector.m_vshiftIncrement.m_spin->value();
+		undo = std::make_unique<UndoableCommand>( "textureProjectionSetSelected -shiftDrag" );
+		return;
+	}
+	if ( end ) {
+		undo.reset();
+		return;
+	}
+	if ( !undo )
+		return;
+	float h = from[0] + du, v = from[1] + dv;
+	if ( g_uvPreviewSnap ) {
+		if ( g_si_globals.shift[0] > 0 )
+			h = std::round( h / g_si_globals.shift[0] ) * g_si_globals.shift[0];
+		if ( g_si_globals.shift[1] > 0 )
+			v = std::round( v / g_si_globals.shift[1] ) * g_si_globals.shift[1];
+	}
+	Select_SetTexdef( &h, &v, 0, 0, 0, 0 );
+	Patch_SetTexdef( &h, &v, 0, 0, 0, 0 );
+	SurfaceInspector_queueDraw();
+}
+
+// the UV preview's Alt+corner drag: three corners' texcoords (the dragged one at the mouse, two pinned where they were) give the
+// face's texture axes exactly: texel = dot( P, A ) + shift on the face's plane, A in the plane; then A = axis / scale.
+// Only the preview's face: other selected faces would need their own three corners
+void SurfaceInspector_uvPin( bool start, int corner, const Vector2& to, const int pins[2], bool end ){
+	static std::unique_ptr<UndoableCommand> undo;
+	static Vector2 pinned[2];
+	Face* face = UVPreview_face();
+	if ( start ) {
+		undo.reset();
+		if ( face == nullptr || g_bp_globals.m_texdefTypeId != TEXDEFTYPEID_VALVE )
+			return globalWarningStream() << "UV pin: a brush face, Valve 220 texturing\n", void();
+		const Winding& w = face->getWinding();
+		for ( int k = 0; k < 2; ++k )
+			pinned[k] = Vector2( w[pins[k]].texcoord[0], w[pins[k]].texcoord[1] );
+		undo = std::make_unique<UndoableCommand>( "textureProjectionSetSelected -uvPin" );
+		return;
+	}
+	if ( end ) {
+		undo.reset();
+		return;
+	}
+	if ( !undo || face == nullptr )
+		return;
+	const Winding& w = face->getWinding();
+	const float W = face->getShader().width(), H = face->getShader().height();
+	Vector2 target = to;
+	if ( g_uvPreviewSnap ) { // the corner on the shift step's grid, in texels
+		if ( g_si_globals.shift[0] > 0 ) target.x() = std::round( target.x() * W / g_si_globals.shift[0] ) * g_si_globals.shift[0] / W;
+		if ( g_si_globals.shift[1] > 0 ) target.y() = std::round( target.y() * H / g_si_globals.shift[1] ) * g_si_globals.shift[1] / H;
+	}
+	const Vector3 n = face->plane3().normal();
+	Vector3 e1 = vector3_normalised( vector3_cross( n, std::fabs( n.z() ) < 0.9f ? Vector3( 0, 0, 1 ) : Vector3( 1, 0, 0 ) ) );
+	const Vector3 e2 = vector3_cross( n, e1 );
+	const Vector3 P[3] = { w[corner].vertex, w[pins[0]].vertex, w[pins[1]].vertex };
+	const Vector2 T[3] = { target, pinned[0], pinned[1] };
+	// [x y 1] [a b c]^T = texel, three rows: Cramer
+	double m[3][3];
+	for ( int i = 0; i < 3; ++i )
+		m[i][0] = vector3_dot( P[i], e1 ), m[i][1] = vector3_dot( P[i], e2 ), m[i][2] = 1;
+	const auto det3 = []( const double a[3][3] ){
+		return a[0][0] * ( a[1][1] * a[2][2] - a[1][2] * a[2][1] ) - a[0][1] * ( a[1][0] * a[2][2] - a[1][2] * a[2][0] ) + a[0][2] * ( a[1][0] * a[2][1] - a[1][1] * a[2][0] );
+	};
+	const double d = det3( m );
+	if ( std::fabs( d ) < 1e-6 )
+		return; // the three corners on a line
+	double abc[2][3];
+	for ( int axis = 0; axis < 2; ++axis )
+		for ( int col = 0; col < 3; ++col ) {
+			double mm[3][3];
+			for ( int i = 0; i < 3; ++i )
+				for ( int j = 0; j < 3; ++j )
+					mm[i][j] = j == col ? T[i][axis] * ( axis == 0 ? W : H ) : m[i][j];
+			abc[axis][col] = det3( mm ) / d;
+		}
+	TextureProjection p;
+	face->GetTexdef( p );
+	Vector3* basis[2] = { &p.m_basis_s, &p.m_basis_t };
+	for ( int axis = 0; axis < 2; ++axis ) {
+		const Vector3 A = e1 * float( abc[axis][0] ) + e2 * float( abc[axis][1] );
+		const float len = vector3_length( A );
+		if ( len < 1e-6f )
+			return; // the face squashed to a line on the texture
+		*basis[axis] = A / len;
+		p.m_texdef.scale[axis] = 1 / len;
+		p.m_texdef.shift[axis] = float( abc[axis][2] ); // texcoord = ( dot( P, axis ) / scale + shift ) / size, both axes (Texdef_basisForNormal)
+	}
+	p.m_texdef.rotate = 0; // the axes say it all
+	face->SetTexdef( p );
+	SurfaceInspector_queueDraw();
+}
+
+// the UV preview's corner, edge and turn drags: scale and rotation from the press's, then the shift so the pivot stays where it was.
+// ponytail: the pivot is the preview face's; other selected faces get the same values, so theirs may move; patches are left alone
+void SurfaceInspector_uvEdit( bool start, float sx, float sy, float dRotate, const std::vector<int>& pivot, bool snap, bool end ){
+	static std::unique_ptr<UndoableCommand> undo;
+	static float scale0[2], rotate0;
+	static std::vector<int> pivotAt;
+	static Vector2 target;
+	const Face* face = UVPreview_face();
+	const auto pivotTex = [&face](){
+		const Winding& w = face->getWinding();
+		Vector2 sum( 0, 0 );
+		const std::size_t n = pivotAt.empty() ? w.numpoints : pivotAt.size();
+		for ( std::size_t i = 0; i < n; ++i ) {
+			const auto& t = w[pivotAt.empty() ? i : std::min<std::size_t>( pivotAt[i], w.numpoints - 1 )].texcoord;
+			sum += Vector2( t[0], t[1] );
+		}
+		return sum / float( n );
+	};
+	if ( start ) {
+		undo.reset();
+		if ( face == nullptr )
+			return;
+		TextureProjection p;
+		face->GetTexdef( p );
+		scale0[0] = p.m_texdef.scale[0], scale0[1] = p.m_texdef.scale[1], rotate0 = p.m_texdef.rotate;
+		pivotAt = pivot;
+		target = pivotTex();
+		undo = std::make_unique<UndoableCommand>( "textureProjectionSetSelected -uvEdit" );
+		return;
+	}
+	if ( end ) {
+		undo.reset();
+		return;
+	}
+	if ( !undo || face == nullptr )
+		return;
+	// snap: what changed lands on round values: scales on 1/16 (1/256 below that), the turn on the rotate step (or 15 degrees),
+	// and the pivot's shift on whole texels; what didn't change is left as it was
+	const auto roundScale = [snap]( float x ){
+		if ( !snap )
+			return std::round( x * 10000 ) / 10000;
+		const float r = std::round( x * 16 ) / 16;
+		return r != 0 ? r : std::round( x * 256 ) / 256;
+	};
+	float h = sx != 1 ? roundScale( scale0[0] * sx ) : scale0[0], v = sy != 1 ? roundScale( scale0[1] * sy ) : scale0[1], r = rotate0 + dRotate;
+	if ( h == 0 || v == 0 )
+		return;
+	if ( snap && dRotate != 0 ) {
+		const float step = g_si_globals.rotate > 0 ? g_si_globals.rotate : 15;
+		r = std::round( r / step ) * step;
+	}
+	r = std::fmod( r + 360, 360 );
+	Select_SetTexdef( 0, 0, &h, &v, &r, 0 );
+	// back to the pivot: texcoord = ... + shift / size
+	const Vector2 now = pivotTex();
+	TextureProjection p;
+	face->GetTexdef( p );
+	float su = p.m_texdef.shift[0] + ( target.x() - now.x() ) * face->getShader().width();
+	float sv = p.m_texdef.shift[1] + ( target.y() - now.y() ) * face->getShader().height();
+	if ( snap )
+		su = std::round( su ), sv = std::round( sv );
+	Select_SetTexdef( &su, &sv, 0, 0, 0, 0 );
+	SurfaceInspector_queueDraw();
+}
+
 void SurfaceInspector::ApplyTexdef_HShift(){
 	const float value = m_hshiftIncrement.m_spin->value();
 	const auto command = StringStream<64>( "textureProjectionSetSelected -hShift ", value );
@@ -1154,9 +1862,10 @@ enum EPasteMode{
 	ePasteProject,
 };
 
+// as Q3Radiant: Ctrl+Shift+middle click puts the copied (middle click) face's material and its surface values on the face
 EPasteMode pastemode_for_modifiers( bool shift, bool ctrl ){
 	if( shift )
-		return ctrl? ePasteProject : ePasteValues;
+		return ctrl? ePasteValues : ePasteProject;
 	else if( ctrl )
 		return ePasteSeamless;
 	return ePasteNone;
@@ -1732,7 +2441,14 @@ void Scene_applyClosestTexture( SelectionTest& test, bool shift, bool ctrl, bool
 	const EPasteMode mode = pastemode_for_modifiers( shift, ctrl );
 	const bool setShader = pastemode_if_setShader( mode, alt );
 
-	if( texturize_selected ){
+	// nothing copied yet (the selected material is just the "materials/" prefix): never paint an empty name
+	if ( setShader && string_empty( shader_get_textureName( TextureBrowser_GetSelectedShader() ) ) ) {
+		globalWarningStream() << "Paint: no material yet; middle click a face (or pick one in Textures) first\n";
+		return;
+	}
+
+	// Q3Radiant's Shift+Ctrl+middle click (ePasteValues) paints only the face under the click, not the selection too
+	if( texturize_selected && mode != ePasteValues ){
 		if( setShader && mode != ePasteSeamless )
 			Select_SetShader( TextureBrowser_GetSelectedShader() );
 		if( mode == ePasteValues )
@@ -1797,6 +2513,7 @@ void SurfaceInspector_registerCommands(){
 	GlobalCommands_insert( "FitTextureWidthOnly", makeCallbackF( SurfaceInspector_FaceFitWidthOnly ) );
 	GlobalCommands_insert( "FitTextureHeightOnly", makeCallbackF( SurfaceInspector_FaceFitHeightOnly ) );
 	GlobalCommands_insert( "TextureProjectAxial", makeCallbackF( SurfaceInspector_ProjectTexture_eProjectAxial ) );
+	GlobalCommands_insert( "TextureProjectFace", makeCallbackF( SurfaceInspector_ProjectTexture_eProjectFace ) );
 	GlobalCommands_insert( "TextureProjectOrtho", makeCallbackF( SurfaceInspector_ProjectTexture_eProjectOrtho ) );
 	GlobalCommands_insert( "TextureProjectCam", makeCallbackF( SurfaceInspector_ProjectTexture_eProjectCam ) );
 	GlobalCommands_insert( "SurfaceInspector", makeCallbackF( SurfaceInspector_toggleShown ), QKeySequence( "S" ) );
@@ -1822,6 +2539,7 @@ void SurfaceInspector_Construct(){
 	GlobalPreferenceSystem().registerPreference( "SI_SurfaceTexdef_Shift2", FloatImportStringCaller( g_si_globals.shift[1] ), FloatExportStringCaller( g_si_globals.shift[1] ) );
 	GlobalPreferenceSystem().registerPreference( "SI_SurfaceTexdef_Rotate", FloatImportStringCaller( g_si_globals.rotate ), FloatExportStringCaller( g_si_globals.rotate ) );
 	GlobalPreferenceSystem().registerPreference( "SnapTToGrid", BoolImportStringCaller( g_si_globals.m_bSnapTToGrid ), BoolExportStringCaller( g_si_globals.m_bSnapTToGrid ) );
+	GlobalPreferenceSystem().registerPreference( "SurfaceInspectorPreviewSnap", BoolImportStringCaller( g_uvPreviewSnap ), BoolExportStringCaller( g_uvPreviewSnap ) );
 
 	typedef FreeCaller<void(const Selectable&), SurfaceInspector_SelectionChanged> SurfaceInspectorSelectionChangedCaller;
 	GlobalSelectionSystem().addSelectionChangeCallback( SurfaceInspectorSelectionChangedCaller() );

@@ -177,9 +177,13 @@ public:
 	}
 	void forEachFile( VisitorFunc visitor, const char* root ) override {
 		if ( m_vpk ) {
-			m_vpk->runForAllEntries(root, [&visitor](const std::string& path, const vpkpp::Entry& entry) {
+			const auto visit = [&visitor](const std::string& path, const vpkpp::Entry& entry) {
 				visitor.file( path.c_str() );
-			});
+			};
+			if ( string_empty( root ) ) // the whole VPK: under a parent dir vpkpp would look for "/..."
+				m_vpk->runForAllEntries( visit );
+			else
+				m_vpk->runForAllEntries( root, visit );
 		}
 	}
 };
