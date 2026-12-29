@@ -10,6 +10,13 @@ the open-source Radiant editor for idTech, Source and GoldSrc games, which itsel
 > (Claude). Upstream does not accept AI-written code, so do not send these changes there.
 > The brush, patch and general editing tools come from upstream.
 
+> **Branch `source-library`:** this branch does not use [sourcepp](https://github.com/craftablescience/sourcepp).
+> VPKs are read through Black Mesa's own `bin/filesystem_stdio.so` and `scenes.image` through its `liblzma.5.dylib`,
+> so the editor needs a Black Mesa install to read game files. The game's libraries export only `CreateInterface`,
+> so VTF, KeyValues (VMF, VMT, gameinfo), FGD, binary DMX (`.pcf`) and MDL/VVD/VTX are read by the editor's own code,
+> written from the layouts in the engine's headers. The q3map2 tools are not built: Black Mesa maps are compiled with
+> `vbsp`, `vvis` and `vrad`. The game bridge (`radiant/bmsgame.cpp`) is built for macOS on Apple Silicon only.
+
 > **Alpha.** Back up Hammer-made VMFs before saving them with MesaRadiant. Developed and tested on **macOS (Apple Silicon)**
 > with Black Mesa and its `opfor` mod; Windows and Linux builds are not tested.
 
@@ -87,7 +94,8 @@ To keep the settings next to the editor (a portable copy), create an empty `sett
   opened from the model and material fields. **Particle Browser** (live preview), **Sound Browser** (play with a timer,
   edit soundscripts as properties or raw), **Skybox Browser** (cubemap preview).
 - **Material Editor:** create and edit VMTs with highlighting and a texture preview; images (TGA, PNG, JPG, BMP, PSD, HDR, GIF)
-  are copied to `materialsrc` and converted to VTF with `vtex` (or sourcepp when vtex is not set). Right-click in Textures:
+  are copied to `materialsrc` and converted to VTF with `vtex`; without vtex the editor writes an uncompressed VTF
+  itself (BGRA8888 or BGR888, from the image formats Qt reads: PSD and HDR need vtex). Right-click in Textures:
   *Create Material* / *Edit Material*.
 - **Model Properties:** skin, body groups, animation with frame number, attachments (axes), collision model, rendercolor,
   modelscale, with a live preview.
@@ -157,14 +165,19 @@ To keep the settings next to the editor (a portable copy), create an empty `sett
 
 ## Compiling
 
-Requires CMake and Qt 6 (Core, Gui, Widgets, Svg, OpenGL, OpenGLWidgets). The other dependencies (sourcepp v2026.11.1,
-libxml2, zlib-ng, pugixml, stb, assimp, ...) are fetched by CMake on the first configure, which needs a network connection.
+Requires CMake, Qt 6 (Core, Gui, Widgets, Svg, OpenGL, OpenGLWidgets) and the `lzma.h` header (xz). The other
+dependencies (libxml2, zlib-ng, pugixml, stb, assimp, ...) are fetched by CMake on the first configure, which needs a
+network connection.
+
+`radiant/bmsgame.cpp` talks to the game's file system interface and is compiled against the headers of a Black Mesa
+source tree whose `public/` matches the game's `bin/` libraries. That tree is not part of this repository: point
+`MESARADIANT_SOURCE_SDK` at it (the folder holding `public/filesystem.h`).
 
 macOS (Homebrew):
 
 ```bash
-brew install cmake qt
-cmake -B build -S . -DCMAKE_PREFIX_PATH=/opt/homebrew
+brew install cmake qt xz
+cmake -B build -S . -DCMAKE_PREFIX_PATH=/opt/homebrew -DMESARADIANT_SOURCE_SDK=/path/to/blackmesa-source
 cmake --build build -j8
 ```
 
@@ -175,7 +188,7 @@ The editor is placed with its data under `install/` (`install/MesaRadiant.<arch>
 ## Credits
 
 - [erysdren](https://github.com/erysdren) and the [WifeRadiant / CRadiant](https://github.com/erysdren/WifeRadiant) contributors
-- [sourcepp](https://github.com/craftablescience/sourcepp)
+- [sourcepp](https://github.com/craftablescience/sourcepp) (used by the `main` branch)
 - [NetRadiant](https://netradiant.gitlab.io/)
 - [NetRadiant-custom](https://github.com/Garux/netradiant-custom)
 - [MRVN-Radiant](https://github.com/MRVN-Radiant/MRVN-Radiant)
