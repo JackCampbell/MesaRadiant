@@ -174,20 +174,6 @@ directory (`install/MesaRadiant.<arch>`). sourcepp is pinned at v2026.11.1.
 - [pandoc-ext/include-files](https://github.com/pandoc-ext/include-files)
 - [Paril](https://github.com/Paril/)
 
-## Supported games
-
-| Game | Overall Support | Notes |
-|---|---|---|
-| Quake | Good | WAD support needs work. |
-| Quake II | Great | |
-| Quake III Arena | Excellent | |
-| DOOM 3 | Good | Occasional crashes when using patch meshes. |
-| Half-Life | Good | WAD and MDL support both need work. |
-| Half-Life 2 | Okay | No displacements, visgroups, and many other limitations. See below. |
-| Vampire: The Masquerade - Bloodlines | Bad | No MDL support. |
-| Portal 2 | Bad | No instances. |
-| Black Mesa | Good (MesaRadiant) | Displacements, visgroups, instances, I/O, decals/overlays, particles, choreo. |
-
 ## Features
 
 ### Can Do
