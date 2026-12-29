@@ -9,7 +9,7 @@
 #include "generic/callback.h"
 #include "string/string.h"
 #include "math/pi.h"
-#include <kvpp/DMX.h>
+#include "dmx.h"
 #include "vtflib.h"
 #include "materialsurface.h"
 #include "qerplugin.h"
@@ -99,33 +99,29 @@ struct ParticleDef
 std::map<std::string, ParticleDef> g_particleDefs;
 bool g_particlesLoaded = false;
 
-using kvpp::DMXElement;
-namespace DMXValue = kvpp::DMXValue;
+using DMXElement = dmx::Element;
 
-const DMXValue::Generic* attribute( const DMXElement& e, const char* key ){
-	// not hasAttribute(): sourcepp v2026.11.1 returns it inverted
-	const auto& a = e[key];
-	return a.isInvalid() ? nullptr : &a.getValue();
+const dmx::Value* attribute( const DMXElement& e, const char* key ){
+	return e.get( key );
 }
 float num( const DMXElement& e, const char* key, float fallback ){
 	if ( const auto* v = attribute( e, key ) ) {
 		if ( const auto* f = std::get_if<float>( v ) ) return *f;
 		if ( const auto* i = std::get_if<int32_t>( v ) ) return float( *i );
 		if ( const auto* b = std::get_if<bool>( v ) ) return *b;
-		if ( const auto* u = std::get_if<uint8_t>( v ) ) return *u;
 	}
 	return fallback;
 }
 Vector3 vec( const DMXElement& e, const char* key, const Vector3& fallback ){
 	if ( const auto* v = attribute( e, key ) )
-		if ( const auto* f = std::get_if<DMXValue::Vector3>( v ) )
+		if ( const auto* f = std::get_if<dmx::Vector3>( v ) )
 			return Vector3( ( *f )[0], ( *f )[1], ( *f )[2] );
 	return fallback;
 }
 Vector4 colour( const DMXElement& e, const char* key, const Vector4& fallback ){
 	if ( const auto* v = attribute( e, key ) )
-		if ( const auto* c = std::get_if<DMXValue::Color>( v ) )
-			return Vector4( c->r, c->g, c->b, c->a ) / 255.f;
+		if ( const auto* c = std::get_if<dmx::Color>( v ) )
+			return Vector4( ( *c )[0], ( *c )[1], ( *c )[2], ( *c )[3] ) / 255.f;
 	return fallback;
 }
 std::string lowered( std::string_view s ){
@@ -134,11 +130,11 @@ std::string lowered( std::string_view s ){
 	return out;
 }
 template<typename F>
-void forEachChild( const kvpp::DMX& dmx, const DMXElement& e, const char* key, F f ){
+void forEachChild( const std::vector<DMXElement>& dmx, const DMXElement& e, const char* key, F f ){
 	if ( const auto* v = attribute( e, key ) )
-		if ( const auto* list = std::get_if<std::vector<DMXValue::Element>>( v ) )
+		if ( const auto* list = std::get_if<std::vector<dmx::Ref>>( v ) )
 			for ( const auto& ref : *list )
-				if ( ref.index >= 0 && std::size_t( ref.index ) < dmx.getElementCount() )
+				if ( ref.index >= 0 && std::size_t( ref.index ) < dmx.size() )
 					f( dmx[ref.index] );
 }
 
@@ -298,14 +294,16 @@ void loadFile( const std::string& path ){
 	std::vector<std::byte> data( file->size() );
 	data.resize( file->getInputStream().read( reinterpret_cast<InputStream::byte_type*>( data.data() ), data.size() ) );
 	file->release();
-	const kvpp::DMX dmx( data );
-	if ( !dmx )
+	std::vector<DMXElement> dmx;
+	if ( !dmx::read( data.data(), data.size(), dmx ) ) {
+		globalWarningStream() << path.c_str() << ": not a binary DMX this editor reads\n";
 		return;
+	}
 	for ( const DMXElement& e : dmx ) {
-		if ( e.getType() != "DmeParticleSystemDefinition" )
+		if ( e.type != "DmeParticleSystemDefinition" )
 			continue;
 		ParticleDef def;
-		def.name = e.getKey();
+		def.name = e.name;
 		if ( const auto* v = attribute( e, "material" ) )
 			if ( const auto* s = std::get_if<std::string>( v ) )
 				def.material = *s;
@@ -318,11 +316,11 @@ void loadFile( const std::string& path ){
 			forEachChild( dmx, e, list, [&]( const DMXElement& op ){ addOperator( def, op ); } );
 		forEachChild( dmx, e, "children", [&]( const DMXElement& child ){
 			if ( const auto* v = attribute( child, "child" ) )
-				if ( const auto* ref = std::get_if<DMXValue::Element>( v ) )
-					if ( ref->index >= 0 && std::size_t( ref->index ) < dmx.getElementCount() )
-						def.children.emplace_back( lowered( dmx[ref->index].getKey() ), num( child, "delay", 0 ) );
+				if ( const auto* ref = std::get_if<dmx::Ref>( v ) )
+					if ( ref->index >= 0 && std::size_t( ref->index ) < dmx.size() )
+						def.children.emplace_back( lowered( dmx[ref->index].name ), num( child, "delay", 0 ) );
 		} );
-		g_particleDefs.emplace( lowered( e.getKey() ), std::move( def ) ); // the first file defining a name wins
+		g_particleDefs.emplace( lowered( e.name ), std::move( def ) ); // the first file defining a name wins
 	}
 }
 
