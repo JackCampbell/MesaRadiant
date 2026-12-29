@@ -7,15 +7,13 @@ cross-platform level editor for idTech, Source Engine, and GoldSrc based games, 
 **Black Mesa** (Source) VMF maps.
 
 > **About this fork:** the changes listed under [MesaRadiant additions](#mesaradiant-additions) are not
-> from upstream and were written with an AI assistant (Claude). Upstream does not accept AI code (see below),
+> from upstream and were written with an AI assistant (Claude). Upstream does not accept AI code,
 > so do not submit them there. This copy is local-only.
 
 The rest of this file, from the Patreon line on, is upstream's README with its lists updated where this fork
 closes an item, and its screenshots replaced by Black Mesa ones (`docs/screenshots`).
 
 Nightly, weekly, and monthly builds can be found [on my Patreon](https://www.patreon.com/c/erysdren).
-
-# NO AI CODE OR CODE CONTRIBUTIONS WILL BE USED, ACCEPTED OR CONSIDERED FOR THIS PROJECT.
 
 ## THIS PROJECT IS STILL IN AN EARLY ALPHA STATE!<br/>DO NOT OVERWRITE HAMMER-MADE VMFS WITH THIS!<br/>MAKE BACKUPS!
 
