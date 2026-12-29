@@ -1,17 +1,14 @@
 // Entity > Physics: drop, throw or push the selected props (point entities with a .mdl) and let them settle on the world,
 // played back in the views and written as their origin / angles in one undo step.
-// A small rigid-body solver after Black Mesa's vphysics settings: gravity 600 in/s², the model's .phy convex hulls, its
-// mass, mass centre and inertia, and friction / elasticity from scripts/surfaceproperties (IVP multiplies the two sides').
-// A prop_ragdoll (a jointed .phy) is a body per solid, from the pose it shows, held at the joints the .phy names;
-// it lies the way it fell as its "angleOverride" (what the game's wc_update_entity writes).
-// A joint keeps the .phy's angle limits (xmin..zmax): the child's turn from its bind pose in the parent, as a rotation
-// vector in the child bone's axes, clamped per axis.
-// ponytail: the limits are on that rotation vector, not IVP's own angle decomposition, and a ragdoll's parts do not
-// collide with each other; IVP's ragdoll constraint if poses must match the game exactly.
-// ponytail: contacts are points inside convexes (hull points in brushes, displacements and other hulls, and back), so
-// edge-against-edge is missed and a thin edge can sink into a face; GJK/EPA between hulls if that matters.
+// The simulation is Black Mesa's own physics, vphysics.so (IVP) from the game's bin folder (bmsgame.cpp), set up as
+// the game does: gravity 600, 15 ms steps, the model's .phy and its key values (mass, damping, surface property),
+// scripts/surfaceproperties. A prop_ragdoll (a jointed .phy) is an object per solid, from the pose it shows, held by
+// the .phy's ragdoll constraints; it lies the way it fell as its "angleOverride" (what the game's wc_update_entity writes).
+// ponytail: world brushes and displacements use the "default" surface property, not their materials' $surfaceprop;
+// a .phy's collisionrules block is not read (the parts of one joint do not collide, everything else does).
 
 #include "brush.h"
+#include "bmsgame.h"
 #include "camwindow.h"
 #include "commands.h"
 #include "gtkmisc.h"
@@ -74,7 +71,6 @@ M mulM( const M& a, const M& b ){
 			r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
 	return r;
 }
-V mulT( const M& r, V v ){ return { r.m[0][0] * v.x + r.m[1][0] * v.y + r.m[2][0] * v.z, r.m[0][1] * v.x + r.m[1][1] * v.y + r.m[2][1] * v.z, r.m[0][2] * v.x + r.m[1][2] * v.y + r.m[2][2] * v.z }; }
 
 constexpr double c_deg = 3.14159265358979323846 / 180;
 M matrixForAngles( V a ){ // Source's AngleMatrix: pitch yaw roll
@@ -89,37 +85,6 @@ V anglesForMatrix( const M& r ){ // Source's MatrixAngles
 	if ( xy > 0.001 )
 		return { std::atan2( -r.m[2][0], xy ) / c_deg, std::atan2( r.m[1][0], r.m[0][0] ) / c_deg, std::atan2( r.m[2][1], r.m[2][2] ) / c_deg };
 	return { std::atan2( -r.m[2][0], xy ) / c_deg, std::atan2( -r.m[0][1], r.m[1][1] ) / c_deg, 0 };
-}
-
-struct Q
-{
-	double w = 1, x = 0, y = 0, z = 0;
-};
-M matrixForQ( Q q ){
-	return { { { 1 - 2 * ( q.y * q.y + q.z * q.z ), 2 * ( q.x * q.y - q.z * q.w ), 2 * ( q.x * q.z + q.y * q.w ) },
-	           { 2 * ( q.x * q.y + q.z * q.w ), 1 - 2 * ( q.x * q.x + q.z * q.z ), 2 * ( q.y * q.z - q.x * q.w ) },
-	           { 2 * ( q.x * q.z - q.y * q.w ), 2 * ( q.y * q.z + q.x * q.w ), 1 - 2 * ( q.x * q.x + q.y * q.y ) } } };
-}
-Q qForMatrix( const M& r ){
-	const double t = r.m[0][0] + r.m[1][1] + r.m[2][2];
-	Q q;
-	if ( t > 0 ) {
-		const double s = std::sqrt( t + 1 ) * 2;
-		q = { s / 4, ( r.m[2][1] - r.m[1][2] ) / s, ( r.m[0][2] - r.m[2][0] ) / s, ( r.m[1][0] - r.m[0][1] ) / s };
-	}
-	else if ( r.m[0][0] > r.m[1][1] && r.m[0][0] > r.m[2][2] ) {
-		const double s = std::sqrt( 1 + r.m[0][0] - r.m[1][1] - r.m[2][2] ) * 2;
-		q = { ( r.m[2][1] - r.m[1][2] ) / s, s / 4, ( r.m[0][1] + r.m[1][0] ) / s, ( r.m[0][2] + r.m[2][0] ) / s };
-	}
-	else if ( r.m[1][1] > r.m[2][2] ) {
-		const double s = std::sqrt( 1 + r.m[1][1] - r.m[0][0] - r.m[2][2] ) * 2;
-		q = { ( r.m[0][2] - r.m[2][0] ) / s, ( r.m[0][1] + r.m[1][0] ) / s, s / 4, ( r.m[1][2] + r.m[2][1] ) / s };
-	}
-	else {
-		const double s = std::sqrt( 1 + r.m[2][2] - r.m[0][0] - r.m[1][1] ) * 2;
-		q = { ( r.m[1][0] - r.m[0][1] ) / s, ( r.m[0][2] + r.m[2][0] ) / s, ( r.m[1][2] + r.m[2][1] ) / s, s / 4 };
-	}
-	return q;
 }
 
 struct Plane
@@ -145,43 +110,6 @@ std::string lower( std::string s ){
 	for ( char& c : s )
 		c = char( std::tolower( static_cast<unsigned char>( c ) ) );
 	return s;
-}
-
-struct Surface
-{
-	double friction = 0.8, elasticity = 0.25;
-};
-const Surface& surfaceProp( std::string name ){
-	static std::map<std::string, Surface> props;
-	if ( props.empty() ) {
-		props["default"];
-		const auto manifest = KeyValues_tokenize( VFS_readText( "scripts/surfaceproperties_manifest.txt" ) );
-		for ( std::size_t f = 0; f + 1 < manifest.size(); ++f ) {
-			if ( !string_equal_nocase( manifest[f].c_str(), "file" ) )
-				continue;
-			const auto t = KeyValues_tokenize( VFS_readText( manifest[f + 1].c_str() ) );
-			for ( std::size_t i = 0; i + 1 < t.size(); ) {
-				if ( t[i + 1] != "{" ) {
-					++i;
-					continue;
-				}
-				std::string block = lower( t[i] );
-				Surface s = props["default"];
-				for ( i += 2; i + 1 < t.size() && t[i] != "}"; i += 2 ) {
-					if ( string_equal_nocase( t[i].c_str(), "base" ) && props.count( lower( t[i + 1] ) ) )
-						s = props[lower( t[i + 1] )];
-					else if ( string_equal_nocase( t[i].c_str(), "friction" ) )
-						s.friction = std::atof( t[i + 1].c_str() );
-					else if ( string_equal_nocase( t[i].c_str(), "elasticity" ) )
-						s.elasticity = std::atof( t[i + 1].c_str() );
-				}
-				++i;
-				props[block] = s;
-			}
-		}
-	}
-	const auto it = props.find( lower( name ) );
-	return it != props.end() ? it->second : props["default"];
 }
 
 std::string readFile( const std::string& path ){
@@ -353,364 +281,6 @@ const Shape* shapeForModel( const std::string& model ){
 	return &s;
 }
 
-struct Body
-{
-	const Shape* shape;
-	Entity* entity = nullptr; // null: a static obstacle
-	bool lost = false; // fell out of the world: it stays where it was
-	int ragdoll = -1, part = -1; // a ragdoll's solid: which ragdoll, which solid
-	V x, v, w; // mass centre, velocities
-	Q q;
-	M r;
-	Surface surface;
-	std::vector<std::vector<V>> points, previous; // per hull, world
-	std::vector<std::vector<Plane>> planes;
-	V mins, maxs;
-	bool dynamic() const { return entity != nullptr && !lost; }
-	V origin() const { return x - mul( r, shape->com ); }
-	double invMass() const { return dynamic() ? 1 / shape->mass : 0; }
-	V invInertia( V a ) const { // world inverse inertia times a
-		if ( !dynamic() )
-			return {};
-		const V b = mulT( r, a ), i = shape->inertia;
-		return mul( r, { i.x > 0 ? b.x / i.x : 0, i.y > 0 ? b.y / i.y : 0, i.z > 0 ? b.z / i.z : 0 } );
-	}
-	void place(){
-		r = matrixForQ( q );
-		const V o = origin();
-		previous = points;
-		points.resize( shape->hulls.size() );
-		planes.resize( shape->hulls.size() );
-		mins = { 1e30, 1e30, 1e30 };
-		maxs = -mins;
-		for ( std::size_t h = 0; h < shape->hulls.size(); ++h ) {
-			points[h].clear();
-			for ( const V& p : shape->hulls[h].points ) {
-				points[h].push_back( o + mul( r, p ) );
-				mins = vmin( mins, points[h].back() );
-				maxs = vmax( maxs, points[h].back() );
-			}
-			planes[h].clear();
-			for ( const Plane& p : shape->hulls[h].planes ) {
-				const V n = mul( r, p.n );
-				planes[h].push_back( { n, p.d + dot( n, o ) } );
-			}
-		}
-		if ( previous.size() != points.size() )
-			previous = points;
-	}
-};
-
-struct Solid // a world brush
-{
-	std::vector<Plane> planes;
-	std::vector<V> corners;
-	V mins, maxs;
-};
-struct Triangle // a displacement's
-{
-	V a, b, c, n, mins, maxs;
-};
-
-// p inside the convex: the face it went in by (from previous, when given) or the nearest one
-bool inside( const std::vector<Plane>& planes, V p, const V* previous, V& normal, double& depth ){
-	double nearest = 1e30, entered = 1e30;
-	V nearestN, enteredN;
-	for ( const Plane& pl : planes ) {
-		const double s = pl.d - dot( pl.n, p );
-		if ( s <= 0 )
-			return false;
-		if ( s < nearest )
-			nearest = s, nearestN = pl.n;
-		if ( previous != nullptr && dot( pl.n, *previous ) - pl.d >= -0.05 && s < entered )
-			entered = s, enteredN = pl.n;
-	}
-	normal = entered < 1e30 ? enteredN : nearestN;
-	depth = entered < 1e30 ? entered : nearest;
-	return true;
-}
-
-struct Contact
-{
-	int a, b; // b < 0: the world
-	V p, n; // n pushes a out
-	double depth;
-	V ra, rb, t1, t2;
-	double kn, kt1, kt2, mu, target, pn = 0, pt1 = 0, pt2 = 0;
-};
-
-struct Joint // a ball joint: the child solid's bone origin, held at a point fixed in the parent solid
-{
-	int parent, child;
-	V anchor; // in the parent's bone space
-	M bind; // the child's bind rotation in the parent
-	double lo[3], hi[3]; // its turn from there, radians about the child's axes
-};
-
-V rotationVector( const M& r ){ // axis × angle
-	const double c = std::clamp( ( r.m[0][0] + r.m[1][1] + r.m[2][2] - 1 ) / 2, -1.0, 1.0 ), angle = std::acos( c ), s = std::sin( angle );
-	const V skew{ r.m[2][1] - r.m[1][2], r.m[0][2] - r.m[2][0], r.m[1][0] - r.m[0][1] };
-	if ( s > 1e-4 )
-		return skew * ( angle / ( 2 * s ) );
-	if ( c > 0 )
-		return skew * 0.5;
-	V axis{ std::sqrt( std::max( 0.0, ( r.m[0][0] + 1 ) / 2 ) ), std::sqrt( std::max( 0.0, ( r.m[1][1] + 1 ) / 2 ) ), std::sqrt( std::max( 0.0, ( r.m[2][2] + 1 ) / 2 ) ) };
-	if ( r.m[0][1] < 0 )
-		axis.y = -axis.y;
-	if ( r.m[0][2] < 0 )
-		axis.z = -axis.z;
-	return axis * angle;
-}
-M transposed( const M& r ){
-	M t;
-	for ( int i = 0; i < 3; ++i )
-		for ( int j = 0; j < 3; ++j )
-			t.m[i][j] = r.m[j][i];
-	return t;
-}
-struct Ragdoll
-{
-	Entity* entity;
-	int first, count, root; // its bodies; the root solid's index
-};
-
-struct World
-{
-	std::vector<Body> bodies;
-	std::vector<Joint> joints;
-	std::vector<Ragdoll> ragdolls;
-	std::vector<Solid> solids;
-	std::vector<Triangle> triangles;
-	std::vector<V> dispPoints;
-	Surface surface; // the world's: "default"
-
-	void contacts( std::vector<Contact>& out ) const {
-		out.clear();
-		for ( std::size_t a = 0; a < bodies.size(); ++a ) {
-			const Body& A = bodies[a];
-			if ( !A.dynamic() )
-				continue;
-			auto add = [&]( int b, V p, V n, double depth ){
-				out.push_back( { int( a ), b, p, n, depth } );
-			};
-			V n;
-			double depth;
-			for ( const Solid& s : solids ) {
-				if ( !overlap( A.mins, A.maxs, s.mins, s.maxs, 0.5 ) )
-					continue;
-				for ( std::size_t h = 0; h < A.points.size(); ++h )
-					for ( std::size_t i = 0; i < A.points[h].size(); ++i )
-						if ( inside( s.planes, A.points[h][i], &A.previous[h][i], n, depth ) )
-							add( -1, A.points[h][i], n, depth );
-				for ( const V& c : s.corners )
-					if ( overlap( c, c, A.mins, A.maxs ) )
-						for ( const auto& hull : A.planes )
-							if ( inside( hull, c, nullptr, n, depth ) )
-								add( -1, c, -n, depth );
-			}
-			for ( const Triangle& t : triangles ) {
-				if ( !overlap( A.mins, A.maxs, t.mins, t.maxs, 1 ) )
-					continue;
-				for ( std::size_t h = 0; h < A.points.size(); ++h )
-					for ( std::size_t i = 0; i < A.points[h].size(); ++i ) {
-						const V p = A.points[h][i];
-						const double s = dot( t.n, p - t.a );
-						if ( s >= 0 || s < -16 || dot( t.n, A.previous[h][i] - t.a ) < -1 )
-							continue;
-						const V q = p - t.n * s; // on the plane: inside all three edges
-						if ( dot( cross( t.b - t.a, q - t.a ), t.n ) >= 0 && dot( cross( t.c - t.b, q - t.b ), t.n ) >= 0 && dot( cross( t.a - t.c, q - t.c ), t.n ) >= 0 )
-							add( -1, p, t.n, -s );
-					}
-			}
-			for ( const V& c : dispPoints )
-				if ( overlap( c, c, A.mins, A.maxs ) )
-					for ( const auto& hull : A.planes )
-						if ( inside( hull, c, nullptr, n, depth ) )
-							add( -1, c, -n, depth );
-			for ( std::size_t b = 0; b < bodies.size(); ++b ) {
-				const Body& B = bodies[b];
-				if ( b == a || !overlap( A.mins, A.maxs, B.mins, B.maxs, 0.5 ) || ( A.ragdoll >= 0 && A.ragdoll == B.ragdoll ) )
-					continue;
-				for ( std::size_t h = 0; h < A.points.size(); ++h )
-					for ( std::size_t i = 0; i < A.points[h].size(); ++i )
-						for ( const auto& hull : B.planes )
-							if ( inside( hull, A.points[h][i], &A.previous[h][i], n, depth ) )
-								add( int( b ), A.points[h][i], n, depth );
-				if ( !B.dynamic() ) // a moving B adds its own points in A
-					for ( const auto& hull : B.points )
-						for ( const V& p : hull )
-							if ( overlap( p, p, A.mins, A.maxs ) )
-								for ( const auto& mine : A.planes )
-									if ( inside( mine, p, nullptr, n, depth ) )
-										add( int( b ), p, -n, depth );
-			}
-		}
-	}
-
-	V velocityAt( int b, V r ) const {
-		return b < 0 ? V{} : bodies[b].v + cross( bodies[b].w, r );
-	}
-	void impulse( Contact& c, V p ){
-		Body& A = bodies[c.a];
-		A.v = A.v + p * A.invMass();
-		A.w = A.w + A.invInertia( cross( c.ra, p ) );
-		if ( c.b >= 0 && bodies[c.b].dynamic() ) {
-			Body& B = bodies[c.b];
-			B.v = B.v - p * B.invMass();
-			B.w = B.w - B.invInertia( cross( c.rb, p ) );
-		}
-	}
-	double effectiveMass( const Contact& c, V d ) const {
-		const Body& A = bodies[c.a];
-		double k = A.invMass() + dot( d, cross( A.invInertia( cross( c.ra, d ) ), c.ra ) );
-		if ( c.b >= 0 ) {
-			const Body& B = bodies[c.b];
-			k += B.invMass() + dot( d, cross( B.invInertia( cross( c.rb, d ) ), c.rb ) );
-		}
-		return k > 0 ? 1 / k : 0;
-	}
-
-	// one step of dt; returns whether anything still moves
-	bool step( double dt, std::vector<Contact>& cs ){
-		for ( Body& b : bodies )
-			if ( b.dynamic() )
-				b.v.z -= 600 * dt; // sv_gravity
-		contacts( cs );
-		for ( Contact& c : cs ) {
-			const Body& A = bodies[c.a];
-			c.ra = c.p - A.x;
-			c.rb = c.b >= 0 ? c.p - bodies[c.b].x : V{};
-			c.t1 = std::fabs( c.n.z ) < 0.9 ? cross( c.n, { 0, 0, 1 } ) : cross( c.n, { 1, 0, 0 } );
-			c.t1 = c.t1 * ( 1 / len( c.t1 ) );
-			c.t2 = cross( c.n, c.t1 );
-			c.kn = effectiveMass( c, c.n );
-			c.kt1 = effectiveMass( c, c.t1 );
-			c.kt2 = effectiveMass( c, c.t2 );
-			const Surface& other = c.b >= 0 ? bodies[c.b].surface : surface;
-			c.mu = A.surface.friction * other.friction;
-			const double vn = dot( A.v + cross( A.w, c.ra ) - velocityAt( c.b, c.rb ), c.n );
-			const double bounce = vn < -40 ? -vn * A.surface.elasticity * other.elasticity : 0;
-			c.target = std::max( bounce, std::min( 0.2 / dt * std::max( c.depth - 0.1, 0.0 ), 150.0 ) );
-		}
-		std::vector<Contact> js; // each joint as three axis constraints (a = the child, b = the parent)
-		for ( const Joint& j : joints ) {
-			const Body& P = bodies[j.parent], & C = bodies[j.child];
-			const V at = P.origin() + mul( P.r, j.anchor ), error = C.origin() - at;
-			for ( const V axis : { V{ 1, 0, 0 }, V{ 0, 1, 0 }, V{ 0, 0, 1 } } ) {
-				Contact c{ j.child, j.parent, at, axis, 0 };
-				c.ra = C.origin() - C.x;
-				c.rb = at - P.x;
-				c.kn = effectiveMass( c, axis );
-				c.target = -0.2 / dt * dot( error, axis );
-				js.push_back( c );
-			}
-		}
-		struct Limit
-		{
-			int a, b; // child, parent
-			V axis;
-			double k, target, sign, total = 0; // sign: +1 keeps the turn up (a lower limit), -1 down, 0 both (a locked axis)
-		};
-		std::vector<Limit> limits;
-		for ( const Joint& j : joints ) {
-			const Body& P = bodies[j.parent], & C = bodies[j.child];
-			const V turn = rotationVector( mulM( transposed( j.bind ), mulM( transposed( P.r ), C.r ) ) );
-			const double t[3] = { turn.x, turn.y, turn.z };
-			for ( int a = 0; a < 3; ++a ) {
-				const bool locked = j.hi[a] - j.lo[a] < 1e-3;
-				const double over = t[a] - j.hi[a], under = j.lo[a] - t[a];
-				if ( !locked && over <= 0 && under <= 0 )
-					continue;
-				const V axis = mul( C.r, V{ a == 0 ? 1.0 : 0, a == 1 ? 1.0 : 0, a == 2 ? 1.0 : 0 } );
-				const double k = dot( axis, C.invInertia( axis ) ) + dot( axis, P.invInertia( axis ) );
-				if ( k <= 0 )
-					continue;
-				const double error = over > 0 ? -over : under > 0 ? under : 0; // what the turn must change by
-				limits.push_back( { j.child, j.parent, axis, 1 / k, 0.2 / dt * error, locked ? 0.0 : over > 0 ? -1.0 : 1.0 } );
-			}
-		}
-		for ( int iteration = 0; iteration < ( joints.empty() ? 12 : 20 ); ++iteration ) {
-			for ( Contact& c : js ) {
-				const Body& A = bodies[c.a];
-				const V vr = A.v + cross( A.w, c.ra ) - velocityAt( c.b, c.rb );
-				impulse( c, c.n * ( c.kn * ( c.target - dot( vr, c.n ) ) ) );
-			}
-			for ( Limit& l : limits ) {
-				Body& C = bodies[l.a], & P = bodies[l.b];
-				double p = l.k * ( l.target - dot( C.w - P.w, l.axis ) );
-				if ( l.sign != 0 ) { // one-sided: the total only pushes back into range
-					const double total = l.sign > 0 ? std::max( l.total + p, 0.0 ) : std::min( l.total + p, 0.0 );
-					p = total - l.total;
-					l.total = total;
-				}
-				C.w = C.w + C.invInertia( l.axis * p );
-				P.w = P.w - P.invInertia( l.axis * p );
-			}
-			for ( Contact& c : cs ) {
-				const Body& A = bodies[c.a];
-				const V vr = A.v + cross( A.w, c.ra ) - velocityAt( c.b, c.rb );
-				const double pn = std::max( c.pn + c.kn * ( c.target - dot( vr, c.n ) ), 0.0 );
-				impulse( c, c.n * ( pn - c.pn ) );
-				c.pn = pn;
-				const V vt = bodies[c.a].v + cross( bodies[c.a].w, c.ra ) - velocityAt( c.b, c.rb );
-				const double limit = c.mu * c.pn;
-				const double p1 = std::clamp( c.pt1 - c.kt1 * dot( vt, c.t1 ), -limit, limit ), p2 = std::clamp( c.pt2 - c.kt2 * dot( vt, c.t2 ), -limit, limit );
-				impulse( c, c.t1 * ( p1 - c.pt1 ) + c.t2 * ( p2 - c.pt2 ) );
-				c.pt1 = p1;
-				c.pt2 = p2;
-			}
-		}
-		bool moving = false;
-		for ( std::size_t i = 0; i < bodies.size(); ++i ) {
-			Body& b = bodies[i];
-			if ( !b.dynamic() )
-				continue;
-			const bool touching = std::any_of( cs.begin(), cs.end(), [i]( const Contact& c ){ return c.a == int( i ); } );
-			if ( touching )
-				b.w = b.w * std::max( 0.0, 1 - 0.5 * dt ); // a little rolling resistance, so it comes to rest
-			b.v = b.v * std::max( 0.0, 1 - b.shape->damping * dt );
-			b.w = b.w * std::max( 0.0, 1 - b.shape->rotdamping * dt );
-			const double speed = len( b.v );
-			if ( speed > 8192 )
-				b.v = b.v * ( 8192 / speed ); // sv_maxvelocity
-			if ( b.ragdoll < 0 )
-				moving |= speed > 3 || len( b.w ) > 0.1;
-			b.x = b.x + b.v * dt;
-			const Q& q = b.q;
-			const V& w = b.w;
-			b.q = { q.w + 0.5 * dt * ( -w.x * q.x - w.y * q.y - w.z * q.z ), q.x + 0.5 * dt * ( w.x * q.w + w.y * q.z - w.z * q.y ),
-			        q.y + 0.5 * dt * ( w.y * q.w + w.z * q.x - w.x * q.z ), q.z + 0.5 * dt * ( w.z * q.w + w.x * q.y - w.y * q.x ) };
-			const double n = std::sqrt( b.q.w * b.q.w + b.q.x * b.q.x + b.q.y * b.q.y + b.q.z * b.q.z );
-			b.q = { b.q.w / n, b.q.x / n, b.q.y / n, b.q.z / n };
-			b.r = matrixForQ( b.q );
-		}
-		for ( const Ragdoll& r : ragdolls ) { // a ragdoll rests when its mass does: a hand may still tremble
-			double mass = 0, v = 0, w = 0;
-			for ( int p = r.first; p < r.first + r.count; ++p )
-				if ( bodies[p].dynamic() ) {
-					mass += bodies[p].shape->mass;
-					v += len( bodies[p].v ) * bodies[p].shape->mass;
-					w += len( bodies[p].w ) * bodies[p].shape->mass;
-				}
-			moving |= mass > 0 && ( v / mass > 3 || w / mass > 0.2 );
-		}
-		for ( int pass = 0; pass < 4; ++pass ) // the joints' drift, shared by mass
-			for ( const Joint& j : joints ) {
-				Body& P = bodies[j.parent], & C = bodies[j.child];
-				const double wp = P.invMass(), wc = C.invMass();
-				if ( wp + wc <= 0 )
-					continue;
-				const V error = C.origin() - ( P.origin() + mul( P.r, j.anchor ) );
-				C.x = C.x - error * ( wc / ( wp + wc ) );
-				P.x = P.x + error * ( wp / ( wp + wc ) );
-			}
-		for ( Body& b : bodies )
-			if ( b.dynamic() )
-				b.place();
-		return moving;
-	}
-};
-
 V parseVector( const char* value ){
 	V v;
 	std::sscanf( value, "%lf %lf %lf", &v.x, &v.y, &v.z );
@@ -721,81 +291,44 @@ V entityAngles( const Entity& e ){
 		return parseVector( e.getKeyValue( "angles" ) );
 	return { 0, std::atof( e.getKeyValue( "angle" ) ), 0 };
 }
-
-bool Body_forEntity( Entity& e, Body& body ){
-	const char* model = e.getKeyValue( "model" );
-	if ( !string_equal_suffix_nocase( model, ".mdl" ) )
-		return false;
-	body.shape = shapeForModel( model );
-	if ( body.shape == nullptr )
-		return false;
-	body.r = matrixForAngles( entityAngles( e ) );
-	body.q = qForMatrix( body.r );
-	body.x = parseVector( e.getKeyValue( "origin" ) ) + mul( body.r, body.shape->com );
-	body.surface = surfaceProp( body.shape->surfaceprop );
-	body.place();
-	return true;
+std::vector<std::byte> phyBytes( const std::string& model ){
+	const std::string phy = readFile( model.substr( 0, model.size() - 4 ) + ".phy" );
+	const auto* p = reinterpret_cast<const std::byte*>( phy.data() );
+	return { p, p + phy.size() };
+}
+std::array<float, 12> matrix34( const M& r, V o ){
+	return { float( r.m[0][0] ), float( r.m[0][1] ), float( r.m[0][2] ), float( o.x ),
+	         float( r.m[1][0] ), float( r.m[1][1] ), float( r.m[1][2] ), float( o.y ),
+	         float( r.m[2][0] ), float( r.m[2][1] ), float( r.m[2][2] ), float( o.z ) };
 }
 
-// a jointed model (a .phy with ragdoll constraints): a body per solid, placed by the bones it shows now
-bool Ragdoll_forEntity( Entity& e, const scene::Path& path, World& world ){
-	const char* model = e.getKeyValue( "model" );
-	if ( !string_equal_suffix_nocase( model, ".mdl" ) )
-		return false;
-	const Phy& phy = phyForModel( model );
-	ModelAnimated* animated = phy.joints.empty() || phy.solids.size() < 2 ? nullptr : Physics_modelUnder( path );
-	if ( animated == nullptr )
-		return false;
-	const auto bones = animated->poseBones();
-	const auto bind = animated->ragdollBind();
-	const M er = matrixForAngles( entityAngles( e ) );
-	const V eo = parseVector( e.getKeyValue( "origin" ) );
-	const int first = int( world.bodies.size() );
-	std::vector<Body> parts;
-	for ( std::size_t i = 0; i < phy.solids.size(); ++i ) {
-		const auto bone = std::find_if( bones.begin(), bones.end(), [&]( const auto& b ){ return b.first == phy.bones[i]; } );
-		if ( bone == bones.end() )
-			return false;
-		const auto& m = bone->second; // column-major: m[col * 4 + row]
-		M br;
+// a simulated object and what it moves: a prop's entity, or a ragdoll's solid
+struct Body
+{
+	int object;
+	Entity* entity;
+	const Shape* shape; // the model's hulls, for the camera ray of Push
+	int ragdoll = -1, part = -1;
+	bool lost = false; // fell out of the world: it stays where it was
+	M r;
+	V o;
+	void read(){
+		float m[12];
+		bmsphys::matrix( object, m );
 		for ( int row = 0; row < 3; ++row )
 			for ( int col = 0; col < 3; ++col )
-				br.m[row][col] = m[col * 4 + row];
-		Body b;
-		b.shape = &phy.solids[i];
-		b.entity = &e;
-		b.ragdoll = int( world.ragdolls.size() );
-		b.part = int( i );
-		b.r = mulM( er, br );
-		b.q = qForMatrix( b.r );
-		b.x = eo + mul( er, V{ m[12], m[13], m[14] } ) + mul( b.r, b.shape->com );
-		b.surface = surfaceProp( b.shape->surfaceprop );
-		b.place();
-		parts.push_back( std::move( b ) );
+				r.m[row][col] = m[row * 4 + col];
+		o = { m[3], m[7], m[11] };
 	}
-	int root = 0;
-	std::vector<bool> child( parts.size() );
-	for ( const Phy::Limits& l : phy.joints ) {
-		const int p = l.parent, c = l.child;
-		if ( p < 0 || c < 0 || std::size_t( p ) >= parts.size() || std::size_t( c ) >= parts.size() || p == c )
-			continue;
-		child[c] = true;
-		Joint j{ first + p, first + c, mulT( parts[p].r, parts[c].origin() - parts[p].origin() ) };
-		for ( int row = 0; row < 3; ++row )
-			for ( int col = 0; col < 3; ++col )
-				j.bind.m[row][col] = std::size_t( c ) < bind.size() ? bind[c][row * 3 + col] : row == col;
-		for ( int a = 0; a < 3; ++a ) {
-			j.lo[a] = l.lo[a] * c_deg;
-			j.hi[a] = l.hi[a] * c_deg;
-		}
-		world.joints.push_back( j );
-	}
-	while ( std::size_t( root ) + 1 < child.size() && child[root] )
-		++root;
-	world.bodies.insert( world.bodies.end(), parts.begin(), parts.end() );
-	world.ragdolls.push_back( { &e, first, int( parts.size() ), root } );
-	return true;
-}
+};
+struct Ragdoll
+{
+	Entity* entity;
+	int first, count, root; // its bodies
+	V last; // the game's CheckSettleStationaryRagdoll: where the root was when it last moved, and when
+	double lastChange = 0;
+	bool asleep = false;
+};
 
 bool solidBrush( const char* classname ){
 	return string_equal( classname, "worldspawn" ) || string_equal( classname, "func_detail" );
@@ -812,112 +345,189 @@ bool passable( const char* shader ){ // tool textures props pass through, and wa
 	return water;
 }
 
+std::vector<std::pair<std::string, std::string>> surfaceFiles(){ // as the game's physics.cpp reads them
+	std::vector<std::pair<std::string, std::string>> files;
+	const auto manifest = KeyValues_tokenize( VFS_readText( "scripts/surfaceproperties_manifest.txt" ) );
+	for ( std::size_t f = 0; f + 1 < manifest.size(); ++f )
+		if ( string_equal_nocase( manifest[f].c_str(), "file" ) )
+			files.emplace_back( manifest[f + 1], VFS_readText( manifest[f + 1].c_str() ) );
+	return files;
+}
+
 enum class Action { Drop, Throw, Push };
 
 void Physics_run( Action action ){
-	World world;
-	world.surface = surfaceProp( "default" );
-	class Selected : public SelectionSystem::Visitor
+	struct Selected
 	{
-		World& m_world;
+		Entity* entity;
+		scene::Path path;
+	};
+	std::vector<Selected> selected;
+	class Visitor : public SelectionSystem::Visitor
+	{
+		std::vector<Selected>& m_selected;
 	public:
-		Selected( World& world ) : m_world( world ){
+		Visitor( std::vector<Selected>& selected ) : m_selected( selected ){
 		}
 		void visit( scene::Instance& instance ) const override {
-			Body body;
 			if ( Entity* e = Node_getEntity( instance.path().top() ) )
-				if ( !e->isContainer() && !Ragdoll_forEntity( *e, instance.path(), m_world ) && Body_forEntity( *e, body ) ) {
-					body.entity = e;
-					m_world.bodies.push_back( body );
-				}
+				if ( !e->isContainer() && string_equal_suffix_nocase( e->getKeyValue( "model" ), ".mdl" ) )
+					m_selected.push_back( { e, instance.path() } );
 		}
 	};
-	GlobalSelectionSystem().foreachSelected( Selected( world ) );
-	if ( world.bodies.empty() ) {
+	GlobalSelectionSystem().foreachSelected( Visitor( selected ) );
+	if ( selected.empty() ) {
 		globalWarningStream() << "Physics: select props with a model (prop_physics and the like)\n";
 		return;
 	}
+	if ( !bmsphys::begin( surfaceFiles() ) ) {
+		globalErrorStream() << "Physics: Black Mesa's vphysics.so could not be loaded:\n" << BmsGame_error();
+		return;
+	}
+
+	std::vector<Body> bodies;
+	std::vector<Ragdoll> ragdolls;
 	V lo{ 1e30, 1e30, 1e30 }, hi = -lo;
-	for ( const Body& b : world.bodies ) {
-		lo = vmin( lo, b.mins );
-		hi = vmax( hi, b.maxs );
+	for ( Selected& s : selected ) {
+		const std::string model = s.entity->getKeyValue( "model" );
+		const Phy& phy = phyForModel( model );
+		const M er = matrixForAngles( entityAngles( *s.entity ) );
+		const V eo = parseVector( s.entity->getKeyValue( "origin" ) );
+		lo = vmin( lo, eo );
+		hi = vmax( hi, eo );
+		ModelAnimated* animated = phy.joints.empty() || phy.solids.size() < 2 ? nullptr : Physics_modelUnder( s.path );
+		if ( animated != nullptr ) { // a ragdoll: each solid at its bone as it is drawn now
+			const auto bones = animated->poseBones();
+			const auto bind = animated->ragdollBind();
+			std::vector<std::array<float, 12>> boneToWorld;
+			for ( std::size_t i = 0; i < phy.solids.size(); ++i ) {
+				const auto bone = std::find_if( bones.begin(), bones.end(), [&]( const auto& b ){ return b.first == phy.bones[i]; } );
+				if ( bone == bones.end() )
+					break;
+				const auto& m = bone->second; // column-major: m[col * 4 + row]
+				M br;
+				for ( int row = 0; row < 3; ++row )
+					for ( int col = 0; col < 3; ++col )
+						br.m[row][col] = m[col * 4 + row];
+				boneToWorld.push_back( matrix34( mulM( er, br ), eo + mul( er, V{ m[12], m[13], m[14] } ) ) );
+			}
+			if ( boneToWorld.size() == phy.solids.size() ) {
+				const std::vector<int> objects = bmsphys::addRagdoll( phyBytes( model ), boneToWorld, bind );
+				if ( !objects.empty() && std::find( objects.begin(), objects.end(), -1 ) == objects.end() ) {
+					std::vector<bool> child( objects.size() );
+					for ( const Phy::Limits& l : phy.joints )
+						if ( l.child >= 0 && std::size_t( l.child ) < child.size() )
+							child[l.child] = true;
+					const int root = int( std::find( child.begin(), child.end(), false ) - child.begin() );
+					ragdolls.push_back( { s.entity, int( bodies.size() ), int( objects.size() ), root < int( objects.size() ) ? root : 0 } );
+					for ( std::size_t i = 0; i < objects.size(); ++i )
+						bodies.push_back( { objects[i], s.entity, &phy.solids[i], int( ragdolls.size() - 1 ), int( i ) } );
+					continue;
+				}
+			}
+		}
+		const float origin[3] = { float( eo.x ), float( eo.y ), float( eo.z ) };
+		const V a = entityAngles( *s.entity );
+		const float angles[3] = { float( a.x ), float( a.y ), float( a.z ) };
+		const int object = bmsphys::addProp( phyBytes( model ), origin, angles, true );
+		if ( object >= 0 )
+			bodies.push_back( { object, s.entity, shapeForModel( model ) } );
+		else
+			globalWarningStream() << "Physics: " << model.c_str() << " has no collision model (.phy)\n";
+	}
+	if ( bodies.empty() ) {
+		bmsphys::end();
+		return;
 	}
 	lo = lo - V{ 4096, 4096, 4096 };
 	hi = hi + V{ 4096, 4096, 4096 };
 
+	// the world around them: solid brushes, displacements, the other props
+	int brushes = 0, triangles = 0, props = 0;
+	double floor = 1e30; // below the lowest brush a prop has left the world
+	std::vector<std::array<float, 9>> soup;
 	Scene_forEachVisibleBrush( GlobalSceneGraph(), [&]( BrushInstance& brush ){
 		const Entity* owner = brush.parent() != nullptr ? Node_getEntity( brush.parent()->path().top() ) : nullptr;
 		if ( owner == nullptr || !solidBrush( owner->getClassName() ) )
 			return;
-		Solid solid;
-		solid.mins = { 1e30, 1e30, 1e30 };
-		solid.maxs = -solid.mins;
+		std::vector<std::array<float, 4>> planes;
+		V mins{ 1e30, 1e30, 1e30 }, maxs = -mins;
 		bool skip = false, displacement = false;
 		Brush_forEachFace( brush.getBrush(), [&]( Face& face ){
 			const Plane3& p = face.getPlane().plane3();
-			solid.planes.push_back( { { p.normal().x(), p.normal().y(), p.normal().z() }, p.dist() } );
+			planes.push_back( { float( p.normal().x() ), float( p.normal().y() ), float( p.normal().z() ), float( p.dist() ) } );
 			for ( const WindingVertex& w : face.getWinding() ) {
-				const V c{ w.vertex.x(), w.vertex.y(), w.vertex.z() };
-				solid.corners.push_back( c );
-				solid.mins = vmin( solid.mins, c );
-				solid.maxs = vmax( solid.maxs, c );
+				mins = vmin( mins, V{ w.vertex.x(), w.vertex.y(), w.vertex.z() } );
+				maxs = vmax( maxs, V{ w.vertex.x(), w.vertex.y(), w.vertex.z() } );
 			}
 			skip |= passable( face.GetShader() );
 			const Face::DispMesh* mesh = face.isDisplacement() ? face.displacementMesh() : nullptr;
 			if ( mesh == nullptr )
 				return;
 			displacement = true;
-			const V up{ p.normal().x(), p.normal().y(), p.normal().z() };
-			auto at = [&]( unsigned i ){ return V{ mesh->points[i].x(), mesh->points[i].y(), mesh->points[i].z() }; };
 			for ( std::size_t i = 0; i + 2 < mesh->indices.size(); i += 3 ) {
-				Triangle t{ at( mesh->indices[i] ), at( mesh->indices[i + 1] ), at( mesh->indices[i + 2] ) };
-				if ( dot( cross( t.b - t.a, t.c - t.a ), up ) < 0 ) // wound about the face's normal, for the edge tests
-					std::swap( t.b, t.c );
-				t.n = cross( t.b - t.a, t.c - t.a );
-				if ( len( t.n ) < 1e-9 )
-					continue;
-				t.n = t.n * ( 1 / len( t.n ) );
-				t.mins = vmin( vmin( t.a, t.b ), t.c );
-				t.maxs = vmax( vmax( t.a, t.b ), t.c );
-				if ( overlap( t.mins, t.maxs, lo, hi ) )
-					world.triangles.push_back( t );
+				std::array<float, 9> t;
+				V tmin{ 1e30, 1e30, 1e30 }, tmax = -tmin;
+				for ( int c = 0; c < 3; ++c ) {
+					const Vector3& v = mesh->points[mesh->indices[i + c]];
+					t[c * 3] = v.x(), t[c * 3 + 1] = v.y(), t[c * 3 + 2] = v.z();
+					tmin = vmin( tmin, V{ v.x(), v.y(), v.z() } );
+					tmax = vmax( tmax, V{ v.x(), v.y(), v.z() } );
+				}
+				if ( overlap( tmin, tmax, lo, hi ) ) {
+					soup.push_back( t );
+					floor = std::min( floor, tmin.z );
+				}
 			}
-			for ( std::size_t i = 0; i < mesh->points.size(); ++i )
-				if ( overlap( at( i ), at( i ), lo, hi ) )
-					world.dispPoints.push_back( at( i ) );
 		} );
-		if ( !skip && !displacement && overlap( solid.mins, solid.maxs, lo, hi ) )
-			world.solids.push_back( std::move( solid ) );
+		if ( !skip && !displacement && overlap( mins, maxs, lo, hi ) ) {
+			bmsphys::addBrush( planes );
+			floor = std::min( floor, mins.z );
+			++brushes;
+		}
 	} );
+	bmsphys::addTriangles( soup );
+	triangles = int( soup.size() );
 	Scene_forEachEntity( [&]( scene::Instance& instance ){
 		Entity* e = Node_getEntity( instance.path().top() );
 		if ( e == nullptr || Instance_isSelected( instance ) || !instance.path().top().get().visible()
 		  || !string_equal_prefix( e->getClassName(), "prop_" ) || string_equal( e->getKeyValue( "solid" ), "0" )
-		  || string_equal( e->getClassName(), "prop_ragdoll" ) ) // ponytail: an unselected ragdoll is no obstacle; its solids as static bodies if props should pile on one
+		  || string_equal( e->getClassName(), "prop_ragdoll" ) || !string_equal_suffix_nocase( e->getKeyValue( "model" ), ".mdl" ) )
+			return; // ponytail: an unselected ragdoll is no obstacle; its solids as static objects if props should pile on one
+		const V o = parseVector( e->getKeyValue( "origin" ) );
+		if ( !overlap( o, o, lo, hi ) )
 			return;
-		Body body;
-		if ( Body_forEntity( *e, body ) && overlap( body.mins, body.maxs, lo, hi ) )
-			world.bodies.push_back( body );
+		const V a = entityAngles( *e );
+		const float origin[3] = { float( o.x ), float( o.y ), float( o.z ) }, angles[3] = { float( a.x ), float( a.y ), float( a.z ) };
+		props += bmsphys::addProp( phyBytes( e->getKeyValue( "model" ) ), origin, angles, false ) >= 0;
 	} );
+	floor = ( floor < 1e30 ? floor : lo.z + 4096 ) - 256;
+	for ( Body& b : bodies )
+		b.read();
+	for ( Ragdoll& r : ragdolls )
+		r.last = bodies[r.first + r.root].o;
 
 	CamWnd* camwnd = g_pParentWnd->GetCamWnd();
 	const Vector3 eye = camwnd != nullptr ? Camera_getOrigin( *camwnd ) : Vector3( 0, 0, 0 );
 	const Vector3 view = camwnd != nullptr ? Camera_getViewVector( *camwnd ) : Vector3( 1, 0, 0 );
 	const V from{ eye.x(), eye.y(), eye.z() }, dir{ -view.x(), -view.y(), -view.z() }; // vpn points back
 	if ( action == Action::Throw )
-		for ( Body& b : world.bodies )
-			if ( b.dynamic() )
-				b.v = dir * 600 + V{ 0, 0, 150 };
+		for ( Body& b : bodies ) {
+			const V v = dir * 600 + V{ 0, 0, 150 };
+			const float velocity[3] = { float( v.x ), float( v.y ), float( v.z ) };
+			bmsphys::setVelocity( b.object, velocity );
+		}
 	if ( action == Action::Push ) { // where the camera looks hits the nearest prop: a blow there
-		int hitBody = -1;
+		int hit = -1;
 		double hitT = 1e30;
-		for ( std::size_t i = 0; i < world.bodies.size(); ++i )
-			for ( const auto& hull : world.bodies[i].planes ) {
-				if ( !world.bodies[i].dynamic() )
-					break;
+		for ( std::size_t i = 0; i < bodies.size(); ++i ) {
+			const Body& b = bodies[i];
+			for ( const Hull& hull : b.shape->hulls ) {
 				double enter = 0, exit = 1e30;
-				for ( const Plane& p : hull ) {
-					const double denom = dot( p.n, dir ), num = p.d - dot( p.n, from );
+				for ( const Plane& local : hull.planes ) {
+					const V n = mul( b.r, local.n );
+					const double d = local.d + dot( n, b.o );
+					const double denom = dot( n, dir ), num = d - dot( n, from );
 					if ( denom == 0 ) {
 						if ( num < 0 )
 							exit = -1;
@@ -928,69 +538,84 @@ void Physics_run( Action action ){
 						exit = std::min( exit, num / denom );
 				}
 				if ( enter <= exit && enter < hitT )
-					hitT = enter, hitBody = int( i );
+					hitT = enter, hit = int( i );
 			}
-		for ( std::size_t i = 0; i < world.bodies.size(); ++i ) {
-			Body& b = world.bodies[i];
-			if ( !b.dynamic() || ( hitBody >= 0 && int( i ) != hitBody ) )
+		}
+		for ( std::size_t i = 0; i < bodies.size(); ++i ) {
+			if ( hit >= 0 && int( i ) != hit )
 				continue;
-			const V at = hitBody >= 0 ? from + dir * hitT : b.x, p = dir * ( b.shape->mass * 350 );
-			b.v = b.v + p * b.invMass();
-			b.w = b.w + b.invInertia( cross( at - b.x, p ) );
+			const V at = hit >= 0 ? from + dir * hitT : bodies[i].o, p = dir * ( bmsphys::mass( bodies[i].object ) * 350 );
+			const float impulse[3] = { float( p.x ), float( p.y ), float( p.z ) }, point[3] = { float( at.x ), float( at.y ), float( at.z ) };
+			bmsphys::applyImpulse( bodies[i].object, impulse, point );
 		}
 	}
 
-	double floor = 1e30; // below the lowest brush a body has left the world
-	for ( const Solid& s : world.solids )
-		floor = std::min( floor, s.mins.z );
-	for ( const Triangle& t : world.triangles )
-		floor = std::min( floor, t.mins.z );
-	floor = ( floor < 1e30 ? floor : lo.z + 4096 ) - 256;
-
-	// simulate; keep 30 frames a second
+	// simulate in the game's 15 ms steps; keep 30 frames a second
 	std::vector<std::vector<std::pair<V, V>>> frames;
-	std::vector<Contact> contacts;
-	const double dt = 1.0 / 120, frame = 1.0 / 30;
+	const double dt = 0.015, frame = 1.0 / 30;
 	double time = 0, still = 0, nextFrame = 0;
 	while ( time < 15 && still < 0.5 ) {
-		double fastest = 0;
-		for ( const Body& b : world.bodies )
-			fastest = std::max( fastest, len( b.v ) );
-		const int substeps = std::clamp( int( std::ceil( fastest * dt / 3 ) ), 1, 8 );
-		bool moving = false;
-		for ( int i = 0; i < substeps; ++i )
-			moving |= world.step( dt / substeps, contacts );
-		for ( Body& b : world.bodies )
-			b.lost |= b.entity != nullptr && b.x.z < floor;
+		if ( time < 1.5 ) // a ragdoll made at rest (standing) sleeps at once: the game's are made moving, from an animation
+			for ( const Body& b : bodies )
+				if ( b.ragdoll >= 0 && !ragdolls[b.ragdoll].asleep )
+					bmsphys::wake( b.object );
+		bmsphys::simulate( float( dt ) );
 		time += dt;
+		bool moving = false;
+		for ( Body& b : bodies ) { // a prop is still when it no longer moves
+			const V o = b.o;
+			const M r = b.r;
+			b.read();
+			b.lost |= b.o.z < floor;
+			double turn = 0;
+			for ( int i = 0; i < 3; ++i )
+				for ( int j = 0; j < 3; ++j )
+					turn = std::max( turn, std::fabs( b.r.m[i][j] - r.m[i][j] ) );
+			moving |= b.ragdoll < 0 && !b.lost && ( len( b.o - o ) > 0.01 || turn > 2e-4 ); // under 0.7 in/s and 0.8°/s
+		}
+		// a ragdoll's joints keep it trembling: the game puts it to sleep once its root has stayed within 1..10 units for 5 s
+		for ( Ragdoll& r : ragdolls ) {
+			if ( r.asleep )
+				continue;
+			const V root = bodies[r.first + r.root].o, delta = root - r.last;
+			const double tolerance = std::clamp( time, 1.0, 10.0 );
+			if ( std::fabs( delta.x ) > tolerance || std::fabs( delta.y ) > tolerance || std::fabs( delta.z ) > tolerance )
+				r.last = root, r.lastChange = time;
+			else if ( time - r.lastChange >= 5 ) {
+				r.asleep = true;
+				for ( int p = 0; p < r.count; ++p )
+					bmsphys::sleep( bodies[r.first + p].object );
+			}
+			moving |= !r.asleep && !bodies[r.first + r.root].lost;
+		}
 		still = moving ? 0 : still + dt;
 		if ( time >= nextFrame || still >= 0.5 || time >= 15 ) {
 			nextFrame += frame;
 			frames.emplace_back();
-			for ( const Body& b : world.bodies )
-				if ( b.entity != nullptr )
-					frames.back().emplace_back( b.origin(), anglesForMatrix( b.r ) );
+			for ( const Body& b : bodies )
+				frames.back().emplace_back( b.o, anglesForMatrix( b.r ) );
 		}
 	}
 
 	UndoableCommand undo( action == Action::Drop ? "physicsDrop" : action == Action::Throw ? "physicsThrow" : "physicsPush" );
 	QElapsedTimer clock;
 	clock.start();
+	const auto clean = []( double a ){ return std::fabs( a ) < 1e-3 ? 0 : a; };
 	for ( std::size_t f = 0; f < frames.size(); ++f ) {
-		std::size_t i = 0;
-		for ( Body& b : world.bodies ) {
-			if ( b.entity == nullptr || ( i++, b.lost ) || b.ragdoll >= 0 )
+		for ( std::size_t i = 0; i < bodies.size(); ++i ) {
+			const Body& b = bodies[i];
+			if ( b.lost || b.ragdoll >= 0 )
 				continue;
-			const auto [ o, a ] = frames[f][i - 1];
+			const auto [ o, a ] = frames[f][i];
 			char value[96];
 			std::snprintf( value, sizeof( value ), "%g %g %g", o.x, o.y, o.z );
 			b.entity->setKeyValue( "origin", value );
-			std::snprintf( value, sizeof( value ), "%g %g %g", std::fabs( a.x ) < 1e-3 ? 0 : a.x, std::fabs( a.y ) < 1e-3 ? 0 : a.y, std::fabs( a.z ) < 1e-3 ? 0 : a.z );
+			std::snprintf( value, sizeof( value ), "%g %g %g", clean( a.x ), clean( a.y ), clean( a.z ) );
 			b.entity->setKeyValue( "angles", value );
 			b.entity->setKeyValue( "angle", "" );
 		}
-		for ( const Ragdoll& r : world.ragdolls ) { // the root solid's bone at the origin, every solid's angles in "angleOverride"
-			if ( std::any_of( world.bodies.begin() + r.first, world.bodies.begin() + r.first + r.count, []( const Body& b ){ return b.lost; } ) )
+		for ( const Ragdoll& r : ragdolls ) { // the root solid's bone at the origin, every solid's angles in "angleOverride"
+			if ( std::any_of( bodies.begin() + r.first, bodies.begin() + r.first + r.count, []( const Body& b ){ return b.lost; } ) )
 				continue;
 			std::string override;
 			for ( int p = 0; p < r.count; ++p ) {
@@ -1012,16 +637,17 @@ void Physics_run( Action action ){
 		QCoreApplication::processEvents( QEventLoop::ExcludeUserInputEvents );
 	}
 	std::set<Entity*> moved;
-	for ( const Body& b : world.bodies )
-		if ( b.entity != nullptr )
-			moved.insert( b.entity );
-	const std::string report = "Physics: " + std::to_string( moved.size() ) + " props (" + std::to_string( world.ragdolls.size() ) + " ragdolls) against " + std::to_string( world.solids.size() )
-	                         + " brushes, " + std::to_string( world.triangles.size() ) + " displacement triangles; " + ( still >= 0.5 ? "settled" : "still moving" )
-	                         + " after " + std::to_string( int( time * 100 ) / 100.0 ).substr( 0, 5 ) + " s\n";
-	globalOutputStream() << report.c_str();
-	for ( const Body& b : world.bodies )
-		if ( b.lost )
+	for ( const Body& b : bodies )
+		moved.insert( b.entity );
+	char report[256];
+	std::snprintf( report, sizeof( report ), "Physics (vphysics.so): %zu props (%zu ragdolls) against %d brushes, %d displacement triangles, %d props; %s after %.2f s\n",
+	               moved.size(), ragdolls.size(), brushes, triangles, props, still >= 0.5 ? "settled" : "still moving", time );
+	globalOutputStream() << report;
+	std::set<Entity*> lost;
+	for ( const Body& b : bodies )
+		if ( b.lost && lost.insert( b.entity ).second )
 			globalWarningStream() << "Physics: " << b.entity->getClassName() << " " << b.entity->getKeyValue( "model" ) << " fell out of the world; left where it was\n";
+	bmsphys::end();
 }
 }
 

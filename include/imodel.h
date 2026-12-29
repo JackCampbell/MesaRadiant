@@ -59,7 +59,7 @@ public:
 	virtual std::vector<std::string> attachments() const { return {}; }	///< attachment point names
 	virtual bool hasCollision() const { return false; }	///< a collision model (.phy) was found
 	virtual std::vector<std::pair<std::string, std::array<float, 16>>> poseBones() const { return {}; }
-	virtual std::vector<std::array<float, 9>> ragdollBind() const { return {}; }	///< per .phy solid: its bone's bind rotation in its parent solid's bone (row-major 3×3), identity for the root	///< each bone as drawn: lowercase name, its matrix in model space (column-major 4×4)
+	virtual std::vector<std::array<float, 12>> ragdollBind() const { return {}; }	///< per .phy solid: its bone in its parent solid's bone, bind pose (3×4 row-major, origin last in each row); identity for the root	///< each bone as drawn: lowercase name, its matrix in model space (column-major 4×4)
 	virtual void setPreviewHelpers( int attachment, bool collision ) {}
 	virtual void setPreviewLook( int skin, int body ) {}
 	virtual std::string skinName( int skin ) const { return {}; }	///< what sets a skin apart: the first material it swaps

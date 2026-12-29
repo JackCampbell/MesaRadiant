@@ -11,7 +11,8 @@ the open-source Radiant editor for idTech, Source and GoldSrc games, which itsel
 > The brush, patch and general editing tools come from upstream.
 
 > **Branch `source-library`:** this branch does not use [sourcepp](https://github.com/craftablescience/sourcepp).
-> VPKs are read through Black Mesa's own `bin/filesystem_stdio.so` and `scenes.image` through its `liblzma.5.dylib`,
+> VPKs are read through Black Mesa's own `bin/filesystem_stdio.so`, `scenes.image` through its `liblzma.5.dylib`,
+> and *Entity → Physics* simulates with its `vphysics.so`,
 > so the editor needs a Black Mesa install to read game files. The game's libraries export only `CreateInterface`,
 > so VTF, KeyValues (VMF, VMT, gameinfo), FGD, binary DMX (`.pcf`) and MDL/VVD/VTX are read by the editor's own code,
 > written from the layouts in the engine's headers. The q3map2 tools are not built: Black Mesa maps are compiled with
@@ -159,8 +160,8 @@ To keep the settings next to the editor (a portable copy), create an empty `sett
 - FGDs are only read from the gamepack folder.
 - Water has refraction, fog and sky reflection, but no reflection of the scene.
 - Particles, beams and other effects are previews written for the editor, not the game's renderer; some look different.
-- Physics is the editor's own solver, not the game's (IVP): results are close to the game's but not the same; a ragdoll's
-  parts do not collide with each other, and unselected ragdolls are not obstacles.
+- Physics runs in the game's own `vphysics.so` (IVP), set up as the game does; world brushes use the "default" surface
+  property, a .phy's `collisionrules` block is not read, and unselected ragdolls are not obstacles.
 - Choreo preview: *face* events (turning the body) are not shown; actors on the stand-in model do not look at targets.
 
 ## Compiling

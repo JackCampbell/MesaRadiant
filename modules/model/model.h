@@ -709,10 +709,12 @@ public:
 		}
 		return bones;
 	}
-	std::vector<std::array<float, 9>> ragdollBind() const override {
-		std::vector<std::array<float, 9>> bind;
-		for ( const auto& e : m_model.m_ragdoll )
-			bind.push_back( e.bindInParent );
+	std::vector<std::array<float, 12>> ragdollBind() const override {
+		std::vector<std::array<float, 12>> bind;
+		for ( const auto& e : m_model.m_ragdoll ) {
+			const auto& r = e.bindInParent;
+			bind.push_back( { r[0], r[1], r[2], float( e.originInParent.x() ), r[3], r[4], r[5], float( e.originInParent.y() ), r[6], r[7], r[8], float( e.originInParent.z() ) } );
+		}
 		return bind;
 	}
 	void setPreviewHelpers( int attachment, bool collision ) override {
