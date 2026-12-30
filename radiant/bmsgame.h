@@ -17,6 +17,7 @@ const char* BmsGame_error();
 
 // a VPK (its *_dir.vpk) mounted in the game's file system (filesystem_stdio.so); -1 when it can't be
 int BmsVpk_open( const char* dirVpk );
+void BmsGame_suspendAsync( bool suspend );
 void BmsVpk_close( int vpk );
 bool BmsVpk_contains( int vpk, const char* name );
 bool BmsVpk_read( int vpk, const char* name, std::vector<std::byte>& out );

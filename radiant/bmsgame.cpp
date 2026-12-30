@@ -93,6 +93,13 @@ int BmsVpk_open( const char* dirVpk ){
 	return vpk;
 }
 
+// every mount waits on the file system's job threads (AsyncFinishAll suspends the pool: ~110 ms each); suspended once
+// around a batch of mounts, the nested waits return at once
+void BmsGame_suspendAsync( bool suspend ){
+	if ( g_fs )
+		suspend ? g_fs->AsyncSuspend() : g_fs->AsyncResume();
+}
+
 void BmsVpk_close( int vpk ){
 	if ( const auto it = g_vpks.find( vpk ); g_fs && it != g_vpks.end() ) {
 		g_fs->RemoveSearchPath( it->second.c_str(), pathId( vpk ).c_str() );
@@ -732,10 +739,12 @@ ISceneFileCache* scenes(){
 void BmsGame_setGamePaths( const std::vector<std::string>& mounts ){
 	if ( !g_fs )
 		return;
+	g_fs->AsyncSuspend();
 	g_fs->RemoveSearchPaths( "GAME" );
 	for ( const std::string& mount : mounts )
 		if ( const std::string name = searchPathName( mount ); !name.empty() )
 			g_fs->AddSearchPath( name.c_str(), "GAME" );
+	g_fs->AsyncResume();
 }
 
 bool BmsSounds_list( std::vector<BmsSoundscript>& out ){
@@ -952,13 +961,6 @@ bool renderInit(){
 		return renderFail( "materialsystem.so: SetMode failed" );
 	if ( ConVar* queue = cvar->FindVar( "mat_queue_mode" ) )
 		queue->SetValue( 0 ); // drawn on this thread
-	// libtometal.so's static shader translation pool is destroyed at exit with its worker threads still running
-	// (std::terminate): registered after it, this runs first and ends the process there, the editor long done
-	// ponytail: the exit code becomes 0
-	std::atexit( [](){
-		std::fflush( nullptr );
-		std::_Exit( 0 );
-	} );
 	g_renderReady = true;
 	return true;
 }

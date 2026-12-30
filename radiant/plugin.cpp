@@ -21,6 +21,8 @@
 
 #include "plugin.h"
 
+#include <QTimer>
+
 #include "debugging/debugging.h"
 
 #include "qerplugin.h"
@@ -120,6 +122,20 @@ Vector3 Camera_getOrigin(){
 	return Camera_getOrigin( *g_pParentWnd->GetCamWnd() );
 }
 
+// the editor mounts and unmounts its VPKs in one go: the game's job threads stay suspended until it is back in the
+// event loop (at exit it never is: the process ends first)
+static void suspendAsyncUntilIdle(){
+	static bool suspended = false;
+	if ( !suspended ) {
+		suspended = true;
+		BmsGame_suspendAsync( true );
+		QTimer::singleShot( 0, [](){
+			BmsGame_suspendAsync( false );
+			suspended = false;
+		} );
+	}
+}
+
 // MesaRadiant: the game's libraries load with the first VPK, from the engine path set by then
 static int bmsVpkOpen( const char* dirVpk ){
 	if ( !BmsGame_load( EnginePath_get() ) ) {
@@ -129,7 +145,12 @@ static int bmsVpkOpen( const char* dirVpk ){
 		reported = true;
 		return -1;
 	}
+	suspendAsyncUntilIdle();
 	return BmsVpk_open( dirVpk );
+}
+static void bmsVpkClose( int vpk ){
+	suspendAsyncUntilIdle();
+	BmsVpk_close( vpk );
 }
 
 // MesaRadiant: the editor's mounts as the game's "GAME" search path, for the game's sound and scene systems
@@ -199,7 +220,7 @@ public:
 		// erysdren: get Qt main window
 		m_radiantcore.getMainWindow = getMainWindow;
 		m_radiantcore.bmsVpkOpen = bmsVpkOpen;
-		m_radiantcore.bmsVpkClose = BmsVpk_close;
+		m_radiantcore.bmsVpkClose = bmsVpkClose;
 		m_radiantcore.bmsVpkContains = BmsVpk_contains;
 		m_radiantcore.bmsVpkRead = BmsVpk_read;
 		m_radiantcore.bmsVpkForEach = BmsVpk_forEach;

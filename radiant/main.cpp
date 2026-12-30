@@ -391,6 +391,7 @@ void remove_local_pid(){
 
 
 int main( int argc, char* argv[] ){
+	setvbuf( stdout, nullptr, _IOLBF, 0 ); // the game libraries' printf lines land in order with the log's
 #ifdef __linux__
 	// Mouse pointer warping functions do not work with the Wayland backend.
 	// Forcing the backend to X11 will let us run using XWayland
@@ -492,5 +493,9 @@ int main( int argc, char* argv[] ){
 	// close the log file if any
 	Sys_LogFile( false );
 
-	return EXIT_SUCCESS;
+	// everything is saved and shut down: the process ends here, before the static teardown of Black Mesa's libraries
+	// (bin/*.so), which call into each other after their file system is gone (pure virtual call, abort) and in
+	// libtometal.so destroy running worker threads (std::terminate)
+	std::fflush( nullptr );
+	std::_Exit( EXIT_SUCCESS );
 }

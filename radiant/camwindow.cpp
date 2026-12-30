@@ -2455,6 +2455,8 @@ static void Lightmaps_draw(){
 		else
 			globalOutputStream() << "Compiled Lighting: " << g_lightmaps.data.faces << " faces' " << ( g_lightmaps.data.hdr ? "HDR" : "LDR" )
 			                     << " lightmaps from " << path.c_str() << " (vrad_dll.so)\n";
+		if ( !path.empty() && Lightmaps_mtime( mapName ) > mtime ) // the lighting is the last compile's: lights and props moved since show where they were
+			globalWarningStream() << "Compiled Lighting: " << path_get_filename_start( mapName ) << " was saved after its .bsp was compiled: the lighting may be out of date (recompile with Build)\n";
 	}
 	if ( g_lightmaps.data.vertices.empty() )
 		return;
