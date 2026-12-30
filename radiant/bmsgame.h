@@ -79,3 +79,19 @@ std::string BmsSounds_wave( const char* name, const char* actorModel );
 bool BmsScenes_read( const char* path, std::vector<std::byte>& out );
 bool BmsScenes_has( const char* path );
 std::string BmsScenes_string( int index );
+
+// the 3D view drawn by the game's own renderer: materialsystem.so with shaderapimetal.so (libtometal.so) in a hidden
+// SDL window, read back. Faces: their material ("materials/" and ".vmt" may be on it), plane normal, x y z u v per
+// winding point (u v as the editor's, 0..1 over the texture). modelview / projection: OpenGL's, column-major.
+// BmsRender_init sets it up once (outside a paint: the SDL window's events repaint); false (and BmsGame_error) when it
+// can't run. rgba: top row first, width * height clamped to the back buffer (the biggest display): both given back
+bool BmsRender_init();
+bool BmsRender_ready();
+struct BmsRenderFace
+{
+	const char* material;
+	float normal[3];
+	std::vector<float> vertices;
+};
+bool BmsRender_frame( int& width, int& height, const float modelview[16], const float projection[16], const float clear[3],
+                      const std::vector<BmsRenderFace>& faces, std::vector<std::uint8_t>& rgba );

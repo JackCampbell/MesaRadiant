@@ -2672,6 +2672,13 @@ void OpenGLShader::construct( const char* name ){
 			state.m_state = RENDER_COLOURARRAY | RENDER_COLOURWRITE | RENDER_DEPTHWRITE;
 			state.m_sort = OpenGLState::eSortLast;
 		}
+		else if ( string_equal( name + 1, "GAME_DEPTH" ) ) { // Game Renderer: the faces the game drew, their depth only
+			// the colour kept by blending (the state system's start assumes colour writes are off, so no mask is set)
+			state.m_state = RENDER_FILL | RENDER_DEPTHTEST | RENDER_DEPTHWRITE | RENDER_CULLFACE | RENDER_COLOURWRITE | RENDER_BLEND;
+			state.m_blend_src = GL_ZERO;
+			state.m_blend_dst = GL_ONE;
+			state.m_sort = OpenGLState::eSortFirst;
+		}
 		else if ( string_equal( name + 1, "POINTFILE" ) ) {
 			state.m_colour = Vector4( 1, 0, 0, 1 );
 			state.m_state = RENDER_DEPTHTEST | RENDER_COLOURWRITE | RENDER_DEPTHWRITE;

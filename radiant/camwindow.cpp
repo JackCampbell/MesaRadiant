@@ -988,6 +988,7 @@ class CamWnd
 	static Shader* m_state_select0;
 	static Shader* m_state_select1;
 	static Shader* m_state_outline;
+	static Shader* m_state_gamedepth;
 	static Shader* m_state_wire;
 	static Shader* m_state_facewire;
 	static Shader* m_state_workzone;
@@ -1033,8 +1034,10 @@ public:
 		m_state_select0 = GlobalShaderCache().capture( "$CAM_OVERLAY" );
 		m_state_select1 = GlobalShaderCache().capture( "$CAM_HIGHLIGHT" );
 		m_state_outline = GlobalShaderCache().capture( "$CAM_OUTLINE" );
+		m_state_gamedepth = GlobalShaderCache().capture( "$GAME_DEPTH" );
 	}
 	static void releaseStates(){
+		GlobalShaderCache().release( "$GAME_DEPTH" );
 		GlobalShaderCache().release( "$CAM_OUTLINE" );
 		GlobalShaderCache().release( "$CAM_HIGHLIGHT" );
 		GlobalShaderCache().release( "$CAM_OVERLAY" );
@@ -1073,6 +1076,7 @@ private:
 Shader* CamWnd::m_state_select0 = 0;
 Shader* CamWnd::m_state_select1 = 0;
 Shader* CamWnd::m_state_outline = 0;
+Shader* CamWnd::m_state_gamedepth = 0;
 Shader* CamWnd::m_state_wire = 0;
 Shader* CamWnd::m_state_facewire = 0;
 Shader* CamWnd::m_state_workzone = 0;
@@ -2012,6 +2016,8 @@ void CamWnd::DisableFreeMove(){
 
 
 #include "renderer.h"
+#include "brush.h"
+#include "bmsgame.h"
 
 class CamRenderer : public Renderer
 {
@@ -2032,6 +2038,8 @@ class CamRenderer : public Renderer
 	Shader* m_state_select1;
 	Shader* m_state_outline;
 	const Vector3& m_viewer;
+	std::vector<BmsRenderFace>* m_gameFaces = nullptr; // Game Renderer: brush faces go to the game, drawn here for depth only
+	Shader* m_gameDepth = nullptr;
 
 public:
 	CamRenderer( RenderStateFlags globalstate, Shader* facewire, Shader* wire, Shader* select0, Shader* select1, Shader* outline, const Vector3& viewer ) :
@@ -2045,6 +2053,10 @@ public:
 		ASSERT_NOTNULL( select0 );
 	//	ASSERT_NOTNULL( select1 );
 		m_state_stack.push_back( state_type() );
+	}
+	void collectGameFaces( std::vector<BmsRenderFace>* faces, Shader* depth ){
+		m_gameFaces = faces;
+		m_gameDepth = depth;
 	}
 
 	void SetState( Shader* state, EStyle style ) override {
@@ -2091,7 +2103,20 @@ public:
 
 		extern bool g_materialsPlaying; // selected: its moving materials play (renderstate.cpp)
 		g_materialsPlaying = ( m_state_stack.back().m_highlight & ( ePrimitive | eFace ) ) != 0;
-		m_state_stack.back().m_state->addRenderable( renderable, world, m_state_stack.back().m_lights );
+		const Face* face = m_gameFaces ? dynamic_cast<const Face*>( &renderable ) : nullptr;
+		if ( face && !face->isDisplacement() && face->getWinding().numpoints >= 3 ) {
+			BmsRenderFace& out = m_gameFaces->emplace_back();
+			out.material = face->GetShader();
+			const Vector3& normal = face->plane3().normal();
+			std::copy_n( &normal[0], 3, out.normal );
+			for ( const WindingVertex& v : face->getWinding() ) {
+				const Vector3 p = matrix4_transformed_point( world, Vector3( v.vertex ) );
+				out.vertices.insert( out.vertices.end(), { p[0], p[1], p[2], v.texcoord[0], v.texcoord[1] } );
+			}
+			m_gameDepth->addRenderable( renderable, world, m_state_stack.back().m_lights );
+		}
+		else
+			m_state_stack.back().m_state->addRenderable( renderable, world, m_state_stack.back().m_lights );
 		g_materialsPlaying = false;
 	}
 
@@ -2291,10 +2316,12 @@ static bool Scene_scriptedSequences( float time ){	///< returns whether a select
 }
 
 static void ScriptedSequences_update(){
-	static QTimer* timer = nullptr;
+	static QPointer<QTimer> timer; // gone with the main window at quit, while the map unloads
+	static bool created = false;
 	static QElapsedTimer clock;
 	static bool queued = false;
-	if ( timer == nullptr ) {
+	if ( !created ) {
+		created = true;
 		timer = new QTimer( MainFrame_getWindow() );
 		QObject::connect( timer, &QTimer::timeout, []{
 			if ( !Scene_scriptedSequences( clock.elapsed() / 1000.f ) )
@@ -2302,10 +2329,12 @@ static void ScriptedSequences_update(){
 			UpdateAllWindows();
 		} );
 	}
-	if ( std::exchange( queued, true ) )
+	if ( timer == nullptr || std::exchange( queued, true ) )
 		return;
 	QTimer::singleShot( 0, []{ // once per burst of scene/selection changes
 		queued = false;
+		if ( timer == nullptr )
+			return;
 		if ( Scene_scriptedSequences( timer->isActive() ? clock.elapsed() / 1000.f : 0 ) ) {
 			if ( !timer->isActive() ) {
 				clock.start();
@@ -2482,6 +2511,93 @@ static void Lightmaps_draw(){
 	gl().glDisable( GL_TEXTURE_2D );
 	gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE );
 	gl().glDepthMask( GL_TRUE );
+}
+
+// View > Camera > Game Renderer: the brush faces drawn by the game's own renderer (materialsystem.so with
+// shaderapimetal.so, bmsgame.cpp) and laid behind the editor's drawing; the faces still write the depth here, so
+// selection, handles, models and entities sit in front of or behind them as before
+// ponytail: brush faces only (displacements, models, sprites, overlays still the editor's), no lightmaps (white)
+bool g_gameRenderer = false;
+ToggleItem g_game_renderer_item{ BoolExportCaller( g_gameRenderer ) };
+static void GameRenderer_set( bool value ){
+	g_gameRenderer = value;
+	g_game_renderer_item.update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+static void GameRendererToggle(){
+	GameRenderer_set( !g_gameRenderer );
+}
+// set up from the event loop once asked for, not inside a paint; the editor draws alone until then
+static bool GameRenderer_ready(){
+	static bool asked = false;
+	if ( !BmsRender_ready() && !asked ) {
+		asked = true;
+		QTimer::singleShot( 0, [](){
+			extern bool BmsGame_mountGame();
+			if ( !BmsGame_mountGame() || !BmsRender_init() ) {
+				globalErrorStream() << "Game Renderer: " << BmsGame_error();
+				GameRenderer_set( false );
+			}
+			else if ( g_camwnd != nullptr )
+				CamWnd_Update( *g_camwnd );
+		} );
+	}
+	return BmsRender_ready();
+}
+static bool GameRenderer_draw( int width, int height, const Matrix4& modelview, const Matrix4& projection, const Vector3& clear,
+                               const std::vector<BmsRenderFace>& faces ){
+	static std::vector<std::uint8_t> rgba;
+	static GLuint texture = 0;
+	int w = width, h = height;
+	if ( !BmsRender_frame( w, h, reinterpret_cast<const float*>( &modelview ),
+	                                               reinterpret_cast<const float*>( &projection ), &clear[0], faces, rgba ) ) {
+		globalErrorStream() << "Game Renderer: " << BmsGame_error();
+		return false;
+	}
+	if ( texture == 0 )
+		gl().glGenTextures( 1, &texture );
+	gl().glUseProgram( 0 );
+	gl().glActiveTexture( GL_TEXTURE0 );
+	gl().glBindTexture( GL_TEXTURE_2D, texture );
+	gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+	gl().glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+	gl().glTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data() );
+	gl().glMatrixMode( GL_PROJECTION );
+	gl().glPushMatrix();
+	gl().glLoadIdentity();
+	gl().glMatrixMode( GL_MODELVIEW );
+	gl().glPushMatrix();
+	gl().glLoadIdentity();
+	gl().glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+	gl().glDisable( GL_LIGHTING );
+	gl().glDisable( GL_FOG );
+	gl().glDisable( GL_CULL_FACE );
+	gl().glDisable( GL_BLEND );
+	gl().glDisable( GL_DEPTH_TEST );
+	gl().glDepthMask( GL_FALSE );
+	gl().glEnable( GL_TEXTURE_2D );
+	gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE );
+	const float quad[] = { -1, -1, 0, 1, 1, -1, 1, 1, 1, 1, 1, 0, -1, 1, 0, 0 }; // its top row first
+	gl().glBindBuffer( GL_ARRAY_BUFFER, 0 );
+	gl().glDisableClientState( GL_COLOR_ARRAY );
+	gl().glDisableClientState( GL_NORMAL_ARRAY );
+	gl().glEnableClientState( GL_VERTEX_ARRAY );
+	gl().glEnableClientState( GL_TEXTURE_COORD_ARRAY );
+	gl().glVertexPointer( 2, GL_FLOAT, 4 * sizeof( float ), quad );
+	gl().glTexCoordPointer( 2, GL_FLOAT, 4 * sizeof( float ), quad + 2 );
+	gl().glDrawArrays( GL_QUADS, 0, 4 );
+	gl().glDisableClientState( GL_TEXTURE_COORD_ARRAY );
+	gl().glDisable( GL_TEXTURE_2D );
+	gl().glTexEnvi( GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE );
+	gl().glBindTexture( GL_TEXTURE_2D, 0 );
+	gl().glDepthMask( GL_TRUE );
+	gl().glEnable( GL_DEPTH_TEST );
+	gl().glMatrixMode( GL_PROJECTION );
+	gl().glPopMatrix();
+	gl().glMatrixMode( GL_MODELVIEW );
+	gl().glPopMatrix();
+	return true;
 }
 // the env_fog_controller the game fogs the map with: an enabled one, the master (spawnflags 1) first
 // Render Light: the map's lights as vrad reads them (utils/vrad/lightmap.cpp ParseLightGeneric, ParseLightSpot,
@@ -2947,8 +3063,15 @@ void CamWnd::Cam_Draw(){
 		                      g_camwindow_globals_private.m_bFaceFill ? m_state_select1 : 0,
 		                      g_camwindow_globals_private.m_bOutlineModels ? m_state_outline : 0,
 		                      m_view.getViewer() );
+		const bool gameRenderer = g_gameRenderer && m_Camera.draw_mode != cd_wire && m_Camera.draw_mode != cd_solid && GameRenderer_ready();
+		std::vector<BmsRenderFace> gameFaces;
+		if ( gameRenderer )
+			renderer.collectGameFaces( &gameFaces, m_state_gamedepth );
 
 		Scene_Render( renderer, m_view );
+		if ( gameRenderer && !GameRenderer_draw( m_Camera.width, m_Camera.height, m_Camera.modelview, m_Camera.projection,
+		                                         Vector3( clearColour[0], clearColour[1], clearColour[2] ), gameFaces ) )
+			GameRenderer_set( false ); // its faces are only in the depth pass this time
 
 		if( g_camwindow_globals_private.m_bShowWorkzone && GlobalSelectionSystem().countSelected() != 0 && GlobalSelectionSystem().ManipulatorMode() != SelectionSystem::eUV ){
 			m_draw_workzone.render( renderer, m_state_workzone );
@@ -3470,6 +3593,7 @@ void Camera_constructPreferences( PreferencesPage& page ){
 	page.appendCheckBox( "", "Render shadows (the light_environment sun's, with Render light)", FreeCaller<void(bool), RenderShadows_set>(), BoolExportCaller( g_renderShadows ) );
 	page.appendCheckBox( "", "Render materials (all moving materials play; else selected ones only)", FreeCaller<void(bool), RenderMaterials_set>(), BoolExportCaller( g_renderMaterials ) );
 	page.appendCheckBox( "", "Render water (all water as in game; else selected water or Game View only)", FreeCaller<void(bool), RenderWater_set>(), BoolExportCaller( g_renderWater ) );
+	page.appendCheckBox( "", "Game Renderer (brush faces drawn by the game's materialsystem.so)", FreeCaller<void(bool), GameRenderer_set>(), BoolExportCaller( g_gameRenderer ) );
 	page.appendCheckBox( "", "Render fog (the map's env_fog_controller)", FreeCaller<void(bool), RenderFog_set>(), BoolExportCaller( g_camwindow_globals_private.m_bRenderFog ) );
 	page.appendCheckBox( "", "Show FPS (top right corner of the camera)", FreeCaller<void(bool), ShowFps_set>(), BoolExportCaller( g_camwindow_globals_private.m_bShowFps ) );
 	page.appendCheckBox( "", "Render skybox (toolsskybox shows the map's skyname)", FreeCaller<void(bool), RenderSkybox_set>(), BoolExportCaller( g_camwindow_globals_private.m_bRenderSkybox ) );
@@ -3608,6 +3732,7 @@ void CamWnd_Construct(){
 	GlobalToggles_insert( "RenderShadows", makeCallbackF( RenderShadowsToggle ), ToggleItem::AddCallbackCaller( g_render_shadows_item ) );
 	GlobalToggles_insert( "RenderMaterials", makeCallbackF( RenderMaterialsToggle ), ToggleItem::AddCallbackCaller( g_render_materials_item ) );
 	GlobalToggles_insert( "RenderWater", makeCallbackF( RenderWaterToggle ), ToggleItem::AddCallbackCaller( g_render_water_item ) );
+	GlobalToggles_insert( "GameRenderer", makeCallbackF( GameRendererToggle ), ToggleItem::AddCallbackCaller( g_game_renderer_item ) );
 	GlobalToggles_insert( "RenderLightmaps", makeCallbackF( RenderLightmapsToggle ), ToggleItem::AddCallbackCaller( g_render_lightmaps_item ) );
 	GlobalCommands_insert( "CameraFieldOfView", makeCallbackF( Camera_fieldOfViewDialog ) );
 	GlobalToggles_insert( "ShowWorkzone3d", makeCallbackF( ShowWorkzone3dToggle ), ToggleItem::AddCallbackCaller( g_show_workzone3d ) );
@@ -3641,6 +3766,7 @@ void CamWnd_Construct(){
 	GlobalPreferenceSystem().registerPreference( "CameraRenderShadows", BoolImportStringCaller( g_renderShadows ), BoolExportStringCaller( g_renderShadows ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderMaterials", BoolImportStringCaller( g_renderMaterials ), BoolExportStringCaller( g_renderMaterials ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderWater", BoolImportStringCaller( g_renderWater ), BoolExportStringCaller( g_renderWater ) );
+	GlobalPreferenceSystem().registerPreference( "CameraGameRenderer", BoolImportStringCaller( g_gameRenderer ), BoolExportStringCaller( g_gameRenderer ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderLightmaps", BoolImportStringCaller( g_renderLightmaps ), BoolExportStringCaller( g_renderLightmaps ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderFog", BoolImportStringCaller( g_camwindow_globals_private.m_bRenderFog ), BoolExportStringCaller( g_camwindow_globals_private.m_bRenderFog ) );
 	GlobalPreferenceSystem().registerPreference( "CameraShowFps", BoolImportStringCaller( g_camwindow_globals_private.m_bShowFps ), BoolExportStringCaller( g_camwindow_globals_private.m_bShowFps ) );

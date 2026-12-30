@@ -4,6 +4,7 @@
 
 #include "bmsgame.h"
 
+#include <CoreGraphics/CoreGraphics.h> // first: its MacTypes Rect before ours
 #include <dlfcn.h>
 #include <cctype>
 #include <cstring>
@@ -491,7 +492,7 @@ bool bspReadable( const char* path ){
 	    && ( header.lumps[LUMP_LIGHTING_HDR].filelen == 0 || header.lumps[LUMP_LIGHTING_HDR].version == LUMP_LIGHTING_VERSION );
 }
 
-struct Rect { int face, w, h, x = 0, y = 0; };
+struct LuxelRect { int face, w, h, x = 0, y = 0; };
 }
 
 bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
@@ -545,7 +546,7 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 	}
 
 	// the world's faces (brush entities are drawn where their entity puts them: not here) that have a lightmap
-	std::vector<Rect> rects;
+	std::vector<LuxelRect> rects;
 	const int last = std::min( count, models[0].firstface + models[0].numfaces );
 	for ( int i = models[0].firstface; i < last; ++i ) {
 		const dface_t& face = lit[i];
@@ -566,13 +567,13 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 	}
 
 	// one atlas, rows of lightmaps tallest first, each with a 1 luxel border of its own edge (no bleeding when filtered)
-	std::vector<Rect*> order;
-	for ( Rect& rect : rects )
+	std::vector<LuxelRect*> order;
+	for ( LuxelRect& rect : rects )
 		order.push_back( &rect );
-	std::sort( order.begin(), order.end(), []( const Rect* a, const Rect* b ){ return a->h > b->h; } );
+	std::sort( order.begin(), order.end(), []( const LuxelRect* a, const LuxelRect* b ){ return a->h > b->h; } );
 	std::size_t area = 0;
 	int widest = 0;
-	for ( const Rect& rect : rects ) {
+	for ( const LuxelRect& rect : rects ) {
 		area += std::size_t( rect.w + 2 ) * ( rect.h + 2 );
 		widest = std::max( widest, rect.w + 2 );
 	}
@@ -580,7 +581,7 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 	while ( std::size_t( out.width ) * out.width < area )
 		out.width *= 2;
 	int x = 0, y = 0, row = 0;
-	for ( Rect* rect : order ) {
+	for ( LuxelRect* rect : order ) {
 		if ( x + rect->w + 2 > out.width ) {
 			x = 0;
 			y += row;
@@ -608,7 +609,7 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 	const auto vertex = [&]( const Vector& p, float u, float v ){
 		out.vertices.insert( out.vertices.end(), { p.x, p.y, p.z, u / out.width, v / out.height } );
 	};
-	for ( const Rect& rect : rects ) {
+	for ( const LuxelRect& rect : rects ) {
 		const dface_t& face = lit[rect.face];
 		const byte* samples = &light[face.lightofs]; // the first lightmap of style 0: the flat one when bumped
 		for ( int py = 0; py < rect.h + 2; ++py )
@@ -786,4 +787,300 @@ std::string BmsScenes_string( int index ){
 	ISceneFileCache* cache = scenes();
 	const char* string = cache && index >= 0 && index < 0x8000 ? cache->GetSceneString( short( index ) ) : nullptr;
 	return string ? string : "";
+}
+
+// ---- the 3D view drawn by the game's renderer: launcher.so's SDL window manager, materialsystem.so, shaderapimetal.so
+
+#include "tier0/icommandline.h"
+#include "icvar.h"
+#include "tier1/convar.h"
+#include "appframework/ilaunchermgr.h"
+#include "materialsystem/imaterialsystem.h"
+#include "materialsystem/imaterial.h"
+#include "materialsystem/imesh.h"
+#include "materialsystem/materialsystem_config.h"
+#include <OpenGL/OpenGL.h>
+
+// the inline mesh builders reach for these (tier2's meshutils, static in the game; tier0's DevMsg, not linked here)
+void DevMsg( const tchar*, ... ){
+}
+void GenerateSequentialIndexBuffer( unsigned short* p, int n, int first ){
+	for ( int i = 0; i < n; ++i )
+		p[i] = first + i;
+}
+void GenerateQuadIndexBuffer( unsigned short* p, int n, int first ){
+	for ( int i = 0, v = first; i < n; i += 6, v += 4 ) {
+		p[i] = v; p[i + 1] = v + 1; p[i + 2] = v + 2; p[i + 3] = v; p[i + 4] = v + 2; p[i + 5] = v + 3;
+	}
+}
+void GeneratePolygonIndexBuffer( unsigned short* p, int n, int first ){
+	for ( int i = 0, v = 1; i < n; i += 3, ++v ) {
+		p[i] = first; p[i + 1] = first + v; p[i + 2] = first + v + 1;
+	}
+}
+void GenerateLineStripIndexBuffer( unsigned short* p, int n, int first ){
+	for ( int i = 0, v = first; i < n; i += 2, ++v ) {
+		p[i] = v; p[i + 1] = v + 1;
+	}
+}
+void GenerateLineLoopIndexBuffer( unsigned short* p, int n, int first ){
+	if ( n < 2 )
+		return;
+	p[0] = first + n / 2 - 1; p[1] = first;
+	for ( int i = 2, v = first; i < n; i += 2, ++v ) {
+		p[i] = v; p[i + 1] = v + 1;
+	}
+}
+
+namespace
+{
+// ponytail: one back buffer the size of the biggest display, the view drawn in its corner (no mode change on resize)
+int c_backWidth = 0, c_backHeight = 0;
+ILauncherMgr* g_launcher = nullptr;
+IMaterialSystem* g_materials = nullptr;
+std::vector<CreateInterfaceFn> g_renderFactories;
+std::vector<IAppSystem*> g_renderSystems; // their QueryInterface too: the material system hands out its shader API's
+bool g_renderTried = false;
+bool g_renderReady = false;
+std::map<std::string, IMaterial*> g_renderMaterials;
+
+void* renderFactory( const char* name, int* rc ){
+	void* found = nullptr;
+	if ( std::strcmp( name, SDLMGR_INTERFACE_VERSION ) == 0 )
+		found = g_launcher;
+	else if ( std::strcmp( name, FILESYSTEM_INTERFACE_VERSION ) == 0 )
+		found = g_fs;
+	for ( IAppSystem* system : g_renderSystems )
+		if ( !found )
+			found = system->QueryInterface( name );
+	for ( CreateInterfaceFn create : g_renderFactories )
+		if ( !found )
+			found = create( name, nullptr );
+	if ( rc )
+		*rc = found ? IFACE_OK : IFACE_FAILED;
+	return found;
+}
+
+bool renderLibrary( const char* name ){
+	void* lib = openLibrary( g_bin, name );
+	const auto create = lib ? reinterpret_cast<CreateInterfaceFn>( dlsym( lib, "CreateInterface" ) ) : nullptr;
+	if ( create )
+		g_renderFactories.push_back( create );
+	return create != nullptr;
+}
+
+bool renderFail( const char* what ){
+	g_error += std::string( "game renderer: " ) + what + "\n";
+	g_materials = nullptr;
+	return false;
+}
+
+bool renderInit(){
+	if ( g_renderTried )
+		return g_materials != nullptr;
+	g_renderTried = true;
+	if ( !g_fs )
+		return renderFail( "no file system" );
+	if ( !renderLibrary( "libvstdlib.so" ) || !renderLibrary( "launcher.so" ) || !renderLibrary( "materialsystem.so" ) )
+		return renderFail( "libraries not loaded" );
+
+	// the SDL window manager makes a Metal window (libtometal.so) with this on the command line
+	void* tier0 = openLibrary( g_bin, "libtier0.so" );
+	const auto commandLine = tier0 ? reinterpret_cast<ICommandLine*( * )()>( dlsym( tier0, "CommandLine_Tier0" ) ) : nullptr;
+	if ( !commandLine )
+		return renderFail( "libtier0.so: no CommandLine_Tier0" );
+	const char* line = commandLine()->GetCmdLine();
+	commandLine()->CreateCmdLine( ( std::string( line && *line ? line : "mesaradiant" ) + " -macrenderer_metal" ).c_str() );
+
+	auto* cvar = static_cast<ICvar*>( renderFactory( CVAR_INTERFACE_VERSION, nullptr ) );
+	if ( !cvar || !cvar->Connect( renderFactory ) || cvar->Init() != INIT_OK )
+		return renderFail( "libvstdlib.so: no " CVAR_INTERFACE_VERSION );
+
+	const std::string root = g_bin.substr( 0, g_bin.size() - 4 ); // <engine>/
+	g_fs->AddSearchPath( ( root + "platform/platform_misc.vpk" ).c_str(), "PLATFORM" );
+	g_fs->AddSearchPath( ( root + "platform" ).c_str(), "PLATFORM" );
+	g_fs->AddSearchPath( g_bin.c_str(), "EXECUTABLE_PATH" );
+
+	const auto createLauncher = reinterpret_cast<ILauncherMgr*( * )()>( localSymbol( "launcher.so", "_Z12CreateSDLMgrv" ) );
+	g_launcher = createLauncher ? createLauncher() : nullptr;
+	if ( !g_launcher || !g_launcher->Connect( renderFactory ) || g_launcher->Init() != INIT_OK )
+		return renderFail( "launcher.so: no SDL window manager" );
+
+	g_materials = static_cast<IMaterialSystem*>( renderFactory( MATERIAL_SYSTEM_INTERFACE_VERSION, nullptr ) );
+	if ( !g_materials )
+		return renderFail( "materialsystem.so: no " MATERIAL_SYSTEM_INTERFACE_VERSION );
+	g_materials->SetShaderAPI( ( g_bin + "shaderapimetal.so" ).c_str() );
+	g_renderSystems.push_back( g_materials );
+	if ( !g_materials->Connect( renderFactory ) )
+		return renderFail( "materialsystem.so: not connected" );
+	g_materials->SetAdapter( 0, MATERIAL_INIT_ALLOCATE_FULLSCREEN_TEXTURE ); // before Init, else nothing reads back
+	g_materials->EnableEditorMaterials(); // as Hammer: editor shaders, white lightmaps
+	if ( g_materials->Init() != INIT_OK )
+		return renderFail( "materialsystem.so: Init failed" );
+	{
+		CGDirectDisplayID displays[16];
+		uint32_t count = 0;
+		CGGetActiveDisplayList( 16, displays, &count );
+		for ( uint32_t i = 0; i < count; ++i )
+			if ( CGDisplayModeRef mode = CGDisplayCopyDisplayMode( displays[i] ) ) {
+				c_backWidth = std::max( c_backWidth, int( CGDisplayModeGetPixelWidth( mode ) ) );
+				c_backHeight = std::max( c_backHeight, int( CGDisplayModeGetPixelHeight( mode ) ) );
+				CGDisplayModeRelease( mode );
+			}
+		if ( c_backWidth == 0 ) {
+			c_backWidth = 2560;
+			c_backHeight = 1600;
+		}
+	}
+	if ( !g_launcher->CreateGameWindow( "MesaRadiant", true, c_backWidth, c_backHeight ) )
+		return renderFail( "no window" );
+	// the window stays hidden: the frames are read back, never shown (SDL2, as launcher.so links it)
+	void* sdl = openLibrary( g_bin, "libSDL2-2.0.0.dylib" );
+	if ( const auto hide = sdl ? reinterpret_cast<void ( * )( void* )>( dlsym( sdl, "SDL_HideWindow" ) ) : nullptr )
+		hide( g_launcher->GetWindowRef() );
+	MaterialSystem_Config_t config = g_materials->GetCurrentConfigForVideoCard();
+	config.SetFlag( MATSYS_VIDCFG_FLAGS_WINDOWED, true );
+	config.m_VideoMode.m_Width = c_backWidth;
+	config.m_VideoMode.m_Height = c_backHeight;
+	config.m_VideoMode.m_Format = IMAGE_FORMAT_BGRA8888;
+	config.m_VideoMode.m_RefreshRate = 0;
+	config.SetFlag( MATSYS_VIDCFG_FLAGS_STENCIL, true );
+	config.SetFlag( MATSYS_VIDCFG_FLAGS_DISABLE_BUMPMAP, true );
+	config.bEditMode = true;
+	g_materials->OverrideConfig( config, false );
+	if ( !g_materials->SetMode( g_launcher->GetWindowRef(), config ) )
+		return renderFail( "materialsystem.so: SetMode failed" );
+	if ( ConVar* queue = cvar->FindVar( "mat_queue_mode" ) )
+		queue->SetValue( 0 ); // drawn on this thread
+	// libtometal.so's static shader translation pool is destroyed at exit with its worker threads still running
+	// (std::terminate): registered after it, this runs first and ends the process there, the editor long done
+	// ponytail: the exit code becomes 0
+	std::atexit( [](){
+		std::fflush( nullptr );
+		std::_Exit( 0 );
+	} );
+	g_renderReady = true;
+	return true;
+}
+
+// the game's setup and frames make their own context current: the editor's (and its bound framebuffer) back after
+struct KeepContext
+{
+	CGLContextObj context = CGLGetCurrentContext();
+	~KeepContext(){
+		CGLSetCurrentContext( context );
+	}
+};
+
+IMaterial* renderMaterial( const char* name ){
+	std::string path = name;
+	if ( path.compare( 0, 10, "materials/" ) == 0 )
+		path.erase( 0, 10 );
+	if ( path.size() > 4 && path.compare( path.size() - 4, 4, ".vmt" ) == 0 )
+		path.resize( path.size() - 4 );
+	IMaterial*& material = g_renderMaterials[path];
+	if ( !material ) {
+		material = g_materials->FindMaterial( path.c_str(), TEXTURE_GROUP_WORLD );
+		material->IncrementReferenceCount();
+	}
+	return material;
+}
+}
+
+bool BmsRender_init(){
+	KeepContext keep;
+	return renderInit();
+}
+
+bool BmsRender_ready(){
+	return g_renderReady;
+}
+
+bool BmsRender_frame( int& width, int& height, const float modelview[16], const float projection[16], const float clear[3],
+                      const std::vector<BmsRenderFace>& faces, std::vector<std::uint8_t>& rgba ){
+	if ( !g_renderReady )
+		return false;
+	KeepContext keep;
+	width = std::clamp( width, 1, c_backWidth );
+	height = std::clamp( height, 1, c_backHeight );
+	rgba.resize( std::size_t( width ) * height * 4 );
+
+	std::map<IMaterial*, std::vector<const BmsRenderFace*>> byMaterial;
+	for ( const BmsRenderFace& face : faces )
+		if ( face.vertices.size() >= 15 )
+			byMaterial[renderMaterial( face.material )].push_back( &face );
+
+	g_materials->BeginFrame( 0.016f );
+	{
+		CMatRenderContextPtr context( g_materials );
+		context->Viewport( 0, 0, width, height );
+		context->ClearColor3ub( std::uint8_t( clear[0] * 255 ), std::uint8_t( clear[1] * 255 ), std::uint8_t( clear[2] * 255 ) );
+		context->ClearBuffers( true, true );
+		VMatrix view, proj; // Source's: row-major, column vectors; OpenGL's arrays are column-major
+		for ( int r = 0; r < 4; ++r )
+			for ( int c = 0; c < 4; ++c ) {
+				view.m[r][c] = modelview[c * 4 + r];
+				proj.m[r][c] = projection[c * 4 + r];
+			}
+		for ( int c = 0; c < 4; ++c ) // OpenGL's depth -1..1 to the shader API's 0..1
+			proj.m[2][c] = 0.5f * ( proj.m[2][c] + proj.m[3][c] );
+		context->MatrixMode( MATERIAL_PROJECTION );
+		context->LoadMatrix( proj );
+		context->MatrixMode( MATERIAL_VIEW );
+		context->LoadMatrix( view );
+		context->MatrixMode( MATERIAL_MODEL );
+		context->LoadIdentity();
+		context->SetToneMappingScaleLinear( Vector( 1, 1, 1 ) );
+		context->BindLightmapPage( MATERIAL_SYSTEM_LIGHTMAP_PAGE_WHITE );
+
+		for ( const auto& [ material, list ] : byMaterial ) {
+			context->Bind( material );
+			IMesh* mesh = context->GetDynamicMesh();
+			int maxVertices = 0, maxIndices = 0;
+			context->GetMaxToRender( mesh, false, &maxVertices, &maxIndices );
+			for ( std::size_t first = 0; first < list.size(); ) {
+				int vertices = 0, indices = 0;
+				std::size_t last = first;
+				for ( ; last < list.size(); ++last ) {
+					const int n = int( list[last]->vertices.size() / 5 );
+					if ( vertices + n > maxVertices || indices + ( n - 2 ) * 3 > maxIndices )
+						break;
+					vertices += n;
+					indices += ( n - 2 ) * 3;
+				}
+				if ( last == first ) // a face bigger than one draw takes: never written past the mesh
+					break;
+				CMeshBuilder builder;
+				builder.Begin( mesh, MATERIAL_TRIANGLES, vertices, indices );
+				int base = 0;
+				for ( std::size_t i = first; i < last; ++i ) {
+					const BmsRenderFace& face = *list[i];
+					const int n = int( face.vertices.size() / 5 );
+					for ( int v = 0; v < n; ++v ) {
+						const float* p = &face.vertices[v * 5];
+						builder.Position3f( p[0], p[1], p[2] );
+						builder.Normal3fv( face.normal );
+						builder.TexCoord2f( 0, p[3], p[4] );
+						builder.TexCoord2f( 1, 0, 0 );
+						builder.Color4ub( 255, 255, 255, 255 );
+						builder.AdvanceVertex();
+					}
+					for ( int t = 1; t + 1 < n; ++t ) {
+						builder.FastIndex( base );
+						builder.FastIndex( base + t );
+						builder.FastIndex( base + t + 1 );
+					}
+					base += n;
+				}
+				builder.End();
+				mesh->Draw();
+				first = last;
+			}
+		}
+		context->ReadPixels( 0, 0, width, height, rgba.data(), IMAGE_FORMAT_RGBA8888 );
+	}
+	g_materials->EndFrame();
+	// no SwapBuffers: libtometal's Present pops the autorelease pool it pushed at the last one, which the editor's
+	// event loop has drained since (a fatal objc error); the frame is read back, never shown
+	return true;
 }

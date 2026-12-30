@@ -974,6 +974,7 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 		create_check_menu_item_with_mnemonic( submenu, "Render Skybox", "RenderSkybox" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Fog", "RenderFog" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Water", "RenderWater" );
+		create_check_menu_item_with_mnemonic( submenu, "Game Renderer", "GameRenderer" );
 		create_check_menu_item_with_mnemonic( submenu, "Compiled Lighting", "RenderLightmaps" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Material", "RenderMaterials" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Light", "RenderLight" );
