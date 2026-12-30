@@ -445,7 +445,9 @@ class TextureKeyHashNoCase
 public:
 	typedef hash_t hash_type;
 	hash_t operator()( const TextureKey& key ) const {
-		return hash_combine( string_hash_nocase( key.second.c_str() ), pod_hash( key.first ) );
+		// the loader's fields, not the struct: its padding bytes are whatever the stack held, and a different hash for the same
+		// texture loaded it again (and again) instead of finding it
+		return hash_combine( hash_combine( string_hash_nocase( key.second.c_str() ), pod_hash( key.first.m_environment ) ), pod_hash( key.first.m_func ) );
 	}
 };
 

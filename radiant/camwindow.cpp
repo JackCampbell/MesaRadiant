@@ -2371,6 +2371,38 @@ static void RenderWater_set( bool value ){
 static void RenderWaterToggle(){
 	RenderWater_set( !g_renderWater );
 }
+// the first frame of a map: everything in it drawn, nothing culled, so the materials, decals, sprites and textures that
+// load when first drawn load while the map loads, not as the camera turns to them
+class WarmUpView final : public VolumeTest
+{
+	const VolumeTest& m_view;
+public:
+	WarmUpView( const VolumeTest& view ) : m_view( view ){
+	}
+	bool TestPoint( const Vector3& point ) const override { return true; }
+	bool TestLine( const Segment& segment ) const override { return true; }
+	bool TestPlane( const Plane3& plane ) const override { return true; }
+	bool TestPlane( const Plane3& plane, const Matrix4& localToWorld ) const override { return true; }
+	VolumeIntersectionValue TestAABB( const AABB& aabb ) const override { return c_volumePartial; }
+	VolumeIntersectionValue TestAABB( const AABB& aabb, const Matrix4& localToWorld ) const override { return c_volumePartial; }
+	bool fill() const override { return m_view.fill(); }
+	const Matrix4& GetViewport() const override { return m_view.GetViewport(); }
+	const Matrix4& GetProjection() const override { return m_view.GetProjection(); }
+	const Matrix4& GetModelview() const override { return m_view.GetModelview(); }
+	const Matrix4& GetViewMatrix() const override { return m_view.GetViewMatrix(); }
+	const Vector3& getViewer() const override { return m_view.getViewer(); }
+	const Vector3& getViewDir() const override { return m_view.getViewDir(); }
+};
+static bool WarmUp_needed(){
+	static const scene::Node* root = nullptr;
+	static std::string name;
+	if ( &GlobalSceneGraph().root() == root && name == Map_Name( g_map ) )
+		return false;
+	root = &GlobalSceneGraph().root();
+	name = Map_Name( g_map );
+	return true;
+}
+
 // the env_fog_controller the game fogs the map with: an enabled one, the master (spawnflags 1) first
 // Render Light: the map's lights as vrad reads them (utils/vrad/lightmap.cpp ParseLightGeneric, ParseLightSpot,
 // SetLightFalloffParams; public/map_utils.cpp SetupLightNormalFromProps), gathered again when the scene changes
@@ -2836,7 +2868,14 @@ void CamWnd::Cam_Draw(){
 		                      g_camwindow_globals_private.m_bOutlineModels ? m_state_outline : 0,
 		                      m_view.getViewer() );
 
-		Scene_Render( renderer, m_view );
+		if ( WarmUp_needed() ) {
+			QElapsedTimer timer;
+			timer.start();
+			Scene_Render( renderer, WarmUpView( m_view ) );
+			globalOutputStream() << "Camera: the map's materials loaded (" << int( timer.elapsed() ) << " ms)\n";
+		}
+		else
+			Scene_Render( renderer, m_view );
 
 		if( g_camwindow_globals_private.m_bShowWorkzone && GlobalSelectionSystem().countSelected() != 0 && GlobalSelectionSystem().ManipulatorMode() != SelectionSystem::eUV ){
 			m_draw_workzone.render( renderer, m_state_workzone );
