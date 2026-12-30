@@ -1445,6 +1445,14 @@ static void create_render_toolbar( QToolBar *toolbar ){
 	toolbar_append_toggle_button( toolbar, "Render Fog: the map's env_fog_controller", "render_fog.png", "RenderFog" );
 	toolbar_append_toggle_button( toolbar, "Animate Models: every model plays its default sequence", "animate_models.png", "AnimateModels" );
 }
+// View > Camera > Compiled Map: the last compile's .bsp
+static void create_compiled_toolbar( QToolBar *toolbar ){
+	toolbar_append_toggle_button( toolbar, "Compiled Lights: vrad's lights where the compile put them", "compiled_lights.png", "CompiledLights" );
+	toolbar_append_toggle_button( toolbar, "Compiled Ambient Samples: each leaf's ambient cube", "compiled_ambient_samples.png", "CompiledAmbientSamples" );
+	toolbar_append_toggle_button( toolbar, "Compiled Ambient: Render Light's ambient from the compile's ambient cubes", "compiled_ambient.png", "CompiledAmbient" );
+	toolbar_append_toggle_button( toolbar, "Compiled Visibility: hide what the camera's PVS cluster and func_occluders don't see", "compiled_visibility.png", "CompiledVisibility" );
+	toolbar_append_toggle_button( toolbar, "Compiled Occluders: func_occluder polygons", "compiled_occluders.png", "CompiledOccluders" );
+}
 // the camera's far clip and the 2D views' depth clip
 static void create_clip_toolbar( QToolBar *toolbar ){
 	toolbar_append_toggle_button( toolbar, "Camera far clip (distance: Preferences > Camera, Ctrl+[ / Ctrl+])", "view_cubicclipping.png", "CameraFarClip" );
@@ -1755,6 +1763,7 @@ void MainFrame::Create(){
 		};
 		addTopToolbar( "Place Toolbar", "Place_Toolbar", []( QToolBar* t ){ Entity_constructToolbar( t ); } );
 		addTopToolbar( "Render Toolbar", "Render_Toolbar", []( QToolBar* t ){ create_render_toolbar( t ); } );
+		addTopToolbar( "Compiled Map Toolbar", "Compiled_Toolbar", []( QToolBar* t ){ create_compiled_toolbar( t ); } );
 		addTopToolbar( "Clip Toolbar", "Clip_Toolbar", []( QToolBar* t ){ create_clip_toolbar( t ); } );
 		addTopToolbar( "Group Toolbar", "Group_Toolbar", []( QToolBar* t ){ void Groups_constructToolbar( QToolBar* ); Groups_constructToolbar( t ); } );
 		addTopToolbar( "Physics Toolbar", "Physics_Toolbar", []( QToolBar* t ){ // Entity > Physics on the selected props
