@@ -229,6 +229,7 @@ public:
 
 	virtual void connectEntities( const scene::Path& e1, const scene::Path& e2, int index ) = 0;
 	virtual void setClassFilter( bool ( *match )( const char* classname ) ) = 0; // hides entities it matches
+	virtual void setWarmUp( bool on ) {} // the camera's first frame of a map: every effect plays once, so its materials load then
 	virtual bool effectsPlaying() const { return false; } // an entity effect (env_steam, env_beam) was drawn moving lately
 	// Source particle systems (particles/*.pcf): their names, and one drawn at the origin as it is `time` seconds in
 	virtual void forEachParticleSystem( const std::function<void( const char* name )>& visit ) const {}
