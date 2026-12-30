@@ -14,8 +14,8 @@ the open-source Radiant editor for idTech, Source and GoldSrc games, which itsel
 > VPKs are read through Black Mesa's own `bin/filesystem_stdio.so`, soundscripts through its `soundemittersystem.so`
 > (as the game loads them, `$gender` filled in for the speaking actor), compiled scenes (`scenes.image`) through its
 > `scenefilecache.so`,
-> *Entity → Physics* simulates with its `vphysics.so`, and *Compiled Lighting* reads a compiled map with its `vrad_dll.so`,
-> so the editor needs a Black Mesa install to read game files. The game's libraries export only `CreateInterface`,
+> *Entity → Physics* simulates with its `vphysics.so`, *Compiled Lighting* and *Compiled Map* read a compiled map with
+> its `vrad_dll.so`, and *Game Renderer* draws brush faces with its `materialsystem.so` (on `shaderapimetal.so`), so the editor needs a Black Mesa install to read game files. The game's libraries export only `CreateInterface`,
 > so VTF, KeyValues (VMF, VMT, gameinfo), FGD, binary DMX (`.pcf`) and MDL/VVD/VTX are read by the editor's own code,
 > written from the layouts in the engine's headers. The q3map2 tools are not built: Black Mesa maps are compiled with
 > `vbsp`, `vvis` and `vrad`. The game bridge (`radiant/bmsgame.cpp`) is built for macOS on Apple Silicon only.
@@ -136,6 +136,19 @@ To keep the settings next to the editor (a portable copy), create an empty `sett
   map's last compile (the `.bsp` beside the `.vmf`, else in `<game>/maps`), read by the game's `vrad_dll.so`, laid
   over the 3D view's world brushes and displacements; read again after each compile. Brush entities and static props
   are not lit by it; faces moved since the compile show the old light.
+- *Compiled Map* (*View → Camera → Compiled Map* and the Compiled Map toolbar, `source-library` branch): more of the
+  last compile's `.bsp`, read by `vrad_dll.so`:
+  - **Lights**: `vrad`'s world lights where the compile put them, in their colour; spot lights with their direction.
+  - **Ambient Samples**: each leaf's ambient cube as a small six-coloured cube.
+  - **Ambient in Render Light**: *Render Light* takes its ambient from the nearest compiled ambient cubes instead of `_ambient`.
+  - **Visibility (PVS, Occluders)**: hides what the camera's visibility cluster cannot see and what a `func_occluder` hides.
+  - **Occluders**: the `func_occluder` polygons.
+- *Game Renderer* (*View → Camera*, `source-library` branch): brush faces drawn by the game's own `materialsystem.so`
+  behind the editor's drawing, with the compile's cubemaps (`env_cubemap`) on each face; selection, handles, models and
+  entities are still the editor's.
+- *Render Light* and *Render Shadows* include the lights, sun and shadow casters inside `func_instance` maps.
+- A map's materials, decals, sprites and particle systems load with the map (the camera's first frame draws everything once),
+  so turning the camera does not stop to load textures; a large map takes a few seconds longer to open.
 - Q3Radiant camera controls (preference): mouse look, A/Z/D/C, Ctrl+right drag, adjustable move/turn speed;
   Shift+click selects (whole func_ group), Shift+Alt+click cycles, Ctrl+Alt+click picks one brush; Alt+U ungroups;
   Shift+Ctrl+middle click pastes the face's surface (with material); Shift+Ctrl+click selects a face and its material in Textures.
@@ -166,6 +179,11 @@ To keep the settings next to the editor (a portable copy), create an empty `sett
 - FGDs are only read from the gamepack folder.
 - Water has refraction, fog and sky reflection, but no reflection of the scene.
 - Particles, beams and other effects are previews written for the editor, not the game's renderer; some look different.
+- *Compiled Map* and *Compiled Lighting* show the last compile: things moved or added since are not in it, and
+  *Visibility* also hides what was built outside the compiled map. *Compiled Lighting* with *Render Light* lights twice
+  (too dark); use one of them.
+- *Game Renderer* draws brush faces only: displacements, models, sprites and overlays are the editor's, and the faces
+  have no lightmaps.
 - Physics runs in the game's own `vphysics.so` (IVP), set up as the game does; world brushes use the "default" surface
   property, a .phy's `collisionrules` block is not read, and unselected ragdolls are not obstacles.
 - Choreo preview: *face* events (turning the body) are not shown; actors on the stand-in model do not look at targets.
