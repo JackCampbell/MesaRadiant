@@ -59,6 +59,36 @@ struct BmsLightmaps
 	std::vector<float> vertices;
 	int faces = 0;
 	bool hdr = false;
+
+	// the rest of what vrad and vvis left in the map, all in world units and linear light (1 = white)
+	// litFaces: each lightmapped face's triangles in vertices, and the PVS clusters of the leaves it is in
+	struct LitFace { int firstVertex, vertexCount; std::vector<int> clusters; };
+	std::vector<LitFace> litFaces;
+	// the lights vrad used (instances merged): type 1 point, 2 spot, 3 sun, 5 sky ambient, 0 surface; spot cone as cosines
+	struct Light { float origin[3], colour[3], direction[3]; int type; float inner, outer, exponent, radius; };
+	std::vector<Light> lights;
+	// the leaves' ambient light cubes (what lights models in the game): +x -x +y -y +z -z
+	struct AmbientSample { float origin[3]; float cube[6][3]; };
+	std::vector<AmbientSample> ambient;
+	// vvis: the BSP tree, its leaves' clusters and what each cluster can see
+	struct Node { float normal[3], dist; int children[2]; }; // a child < 0: leaf -( child + 1 )
+	struct Leaf { int cluster; float mins[3], maxs[3]; std::vector<int> samples; }; // samples: into ambient
+	std::vector<Node> nodes;
+	std::vector<Leaf> leaves;
+	int clusters = 0, rowBytes = 0;
+	std::vector<std::uint8_t> pvs; // clusters rows of rowBytes, bit c: cluster c seen
+	// func_occluder polygons (x y z per point) and the env_cubemap samples vbsp built
+	struct Occluder { float normal[3], dist; std::vector<float> points; };
+	std::vector<Occluder> occluders;
+	struct Cubemap { int origin[3]; int size; };
+	std::vector<Cubemap> cubemaps;
+
+	int leafAt( const float point[3] ) const;
+	// the leaves a box reaches, each visited until visit returns true (then true)
+	bool forLeaves( const float mins[3], const float maxs[3], const std::function<bool( const Leaf& )>& visit ) const;
+	bool sees( int fromCluster, int cluster ) const {
+		return fromCluster < 0 || cluster < 0 || pvs.empty() || ( pvs[std::size_t( fromCluster ) * rowBytes + ( cluster >> 3 )] >> ( cluster & 7 ) & 1 );
+	}
 };
 bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out );
 
@@ -96,3 +126,7 @@ struct BmsRenderFace
 };
 bool BmsRender_frame( int& width, int& height, const float modelview[16], const float projection[16], const float clear[3],
                       const std::vector<BmsRenderFace>& faces, std::vector<std::uint8_t>& rgba );
+// the map's last compile for the frames' env_cubemap reflections: its .bsp mounted (the cubemaps vbsp packed into it) and
+// each face given the nearest of its cubemaps; an empty path: none. Gives how many cubemap textures it found (with the
+// map's cubemapdefault), -1 when the path is the one already set
+int BmsRender_setCompiled( const std::string& bspPath, const std::vector<BmsLightmaps::Cubemap>& cubemaps );

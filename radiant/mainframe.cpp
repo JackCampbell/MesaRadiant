@@ -976,6 +976,14 @@ void create_view_menu( QMenuBar *menubar, MainFrame::EViewStyle style ){
 		create_check_menu_item_with_mnemonic( submenu, "Render Water", "RenderWater" );
 		create_check_menu_item_with_mnemonic( submenu, "Game Renderer", "GameRenderer" );
 		create_check_menu_item_with_mnemonic( submenu, "Compiled Lighting", "RenderLightmaps" );
+		{
+			QMenu* compiled = submenu->addMenu( "Compiled Map" ); // the last compile's .bsp
+			create_check_menu_item_with_mnemonic( compiled, "Lights", "CompiledLights" );
+			create_check_menu_item_with_mnemonic( compiled, "Ambient Samples", "CompiledAmbientSamples" );
+			create_check_menu_item_with_mnemonic( compiled, "Ambient in Render Light", "CompiledAmbient" );
+			create_check_menu_item_with_mnemonic( compiled, "Visibility (PVS, Occluders)", "CompiledVisibility" );
+			create_check_menu_item_with_mnemonic( compiled, "Occluders", "CompiledOccluders" );
+		}
 		create_check_menu_item_with_mnemonic( submenu, "Render Material", "RenderMaterials" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Light", "RenderLight" );
 		create_check_menu_item_with_mnemonic( submenu, "Render Shadows", "RenderShadows" );

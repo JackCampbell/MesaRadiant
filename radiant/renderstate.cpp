@@ -1186,6 +1186,7 @@ class LightPreviewProgram final : public GLProgram
 	bool m_failed = false;
 	GLint u_count = -1, u_pos = -1, u_col = -1, u_dir = -1, u_att = -1, u_cone = -1, u_sunDir = -1, u_sunCol = -1, u_ambient = -1;
 	GLint u_shadowOn = -1, u_shadowMatrix = -1, u_shadowBias = -1, u_shadowTexel = -1, u_shadowNormal = -1;
+	GLint u_ambCount = -1, u_ambPos = -1, u_ambCube = -1, u_eyeToWorld = -1;
 	bool build(){
 		m_program = GLSL_build(
 			"varying vec3 v_eye, v_normal;\n"
@@ -1202,7 +1203,20 @@ class LightPreviewProgram final : public GLProgram
 			"uniform vec2 u_cone[MAX];\n" // inner, outer cosines; -2: a point light
 			"uniform vec3 u_sunDir, u_sunCol, u_ambient;\n"
 			"uniform sampler2D u_shadow; uniform mat4 u_shadowMatrix; uniform float u_shadowOn, u_shadowBias, u_shadowTexel, u_shadowNormal;\n"
+			"#define AMB 16\n"
+			"uniform int u_ambCount; uniform vec3 u_ambPos[AMB], u_ambCube[AMB * 6]; uniform mat3 u_eyeToWorld;\n" // vrad's ambient cubes, eye space
 			"varying vec3 v_eye, v_normal;\n"
+			"vec3 ambientAt( vec3 n ){\n" // the cubes as the engine reads one (the normal's squares weigh its 3 sides), nearer ones weighing more
+			"  if ( u_ambCount == 0 ) return u_ambient;\n"
+			"  vec3 w = u_eyeToWorld * n, w2 = w * w, sum = vec3( 0.0 ); float total = 0.0;\n"
+			"  for ( int i = 0; i < AMB; ++i ) {\n"
+			"    if ( i >= u_ambCount ) break;\n"
+			"    vec3 d = u_ambPos[i] - v_eye; float k = 1.0 / ( dot( d, d ) + 256.0 ); k *= k;\n"
+			"    sum += k * ( w2.x * u_ambCube[i * 6 + ( w.x >= 0.0 ? 0 : 1 )] + w2.y * u_ambCube[i * 6 + ( w.y >= 0.0 ? 2 : 3 )] + w2.z * u_ambCube[i * 6 + ( w.z >= 0.0 ? 4 : 5 )] );\n"
+			"    total += k;\n"
+			"  }\n"
+			"  return sum / total;\n"
+			"}\n"
 			"float sunLit( vec3 n ){\n" // the share of 4 shadow map samples around this point the sun reaches; 1 outside the map
 			"  if ( u_shadowOn < 0.5 ) return 1.0;\n"
 			"  vec4 s = u_shadowMatrix * vec4( v_eye + n * u_shadowNormal, 1.0 );\n"
@@ -1217,7 +1231,7 @@ class LightPreviewProgram final : public GLProgram
 			"void main(){\n"
 			"  vec3 n = normalize( v_normal );\n"
 			"  float sun = max( dot( n, -u_sunDir ), 0.0 );\n"
-			"  vec3 light = u_ambient + u_sunCol * ( sun > 0.0 ? sun * sunLit( n ) : 0.0 );\n"
+			"  vec3 light = ambientAt( n ) + u_sunCol * ( sun > 0.0 ? sun * sunLit( n ) : 0.0 );\n"
 			"  for ( int i = 0; i < MAX; ++i ) {\n"
 			"    if ( i >= u_count ) break;\n"
 			"    vec3 l = u_pos[i].xyz - v_eye; float d = length( l ); l /= d;\n"
@@ -1255,6 +1269,10 @@ class LightPreviewProgram final : public GLProgram
 		u_sunDir = gl().glGetUniformLocation( m_program, "u_sunDir" );
 		u_sunCol = gl().glGetUniformLocation( m_program, "u_sunCol" );
 		u_ambient = gl().glGetUniformLocation( m_program, "u_ambient" );
+		u_ambCount = gl().glGetUniformLocation( m_program, "u_ambCount" );
+		u_ambPos = gl().glGetUniformLocation( m_program, "u_ambPos" );
+		u_ambCube = gl().glGetUniformLocation( m_program, "u_ambCube" );
+		u_eyeToWorld = gl().glGetUniformLocation( m_program, "u_eyeToWorld" );
 		gl().glUseProgram( 0 );
 		return true;
 	}
@@ -1296,6 +1314,24 @@ public:
 		gl().glUniform3f( u_sunDir, sun.x(), sun.y(), sun.z() );
 		gl().glUniform3f( u_sunCol, lp.sunColour.x(), lp.sunColour.y(), lp.sunColour.z() );
 		gl().glUniform3f( u_ambient, lp.ambient.x(), lp.ambient.y(), lp.ambient.z() );
+		{
+			const std::size_t n = std::min( lp.ambientSamples.size(), LightPreview::maxAmbient );
+			float pos[LightPreview::maxAmbient * 3], cube[LightPreview::maxAmbient * 18];
+			for ( std::size_t i = 0; i < n; ++i ) {
+				const Vector3 p = matrix4_transformed_point( g_frameModelview, lp.ambientSamples[i].origin );
+				std::copy_n( &p.x(), 3, pos + i * 3 );
+				for ( int side = 0; side < 6; ++side )
+					std::copy_n( &lp.ambientSamples[i].cube[side].x(), 3, cube + i * 18 + side * 3 );
+			}
+			gl().glUniform1i( u_ambCount, int( n ) );
+			if ( n != 0 ) {
+				gl().glUniform3fv( u_ambPos, n, pos );
+				gl().glUniform3fv( u_ambCube, n * 6, cube );
+				const Matrix4& m = g_frameModelview; // a rotation: its transpose turns eye directions back to the world's
+				const float toWorld[9] = { m.xx(), m.yx(), m.zx(), m.xy(), m.yy(), m.zy(), m.xz(), m.yz(), m.zz() };
+				gl().glUniformMatrix3fv( u_eyeToWorld, 1, GL_FALSE, toWorld );
+			}
+		}
 		gl().glUniform1f( u_shadowOn, lp.shadows ? 1.f : 0.f );
 		if ( lp.shadows ) { // eye space -> the sun's map: 0..1 texture coordinates and depth
 			const Matrix4 bias( 0.5f, 0, 0, 0, 0, 0.5f, 0, 0, 0, 0, 0.5f, 0, 0.5f, 0.5f, 0.5f, 1 );

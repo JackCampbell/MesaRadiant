@@ -2018,6 +2018,7 @@ void CamWnd::DisableFreeMove(){
 #include "renderer.h"
 #include "brush.h"
 #include "bmsgame.h"
+#include "lightpreview.h"
 
 class CamRenderer : public Renderer
 {
@@ -2431,7 +2432,9 @@ static std::int64_t Lightmaps_mtime( const std::string& path ){
 	struct stat st;
 	return stat( path.c_str(), &st ) == 0 ? std::int64_t( st.st_mtimespec.tv_sec ) * 1000000000 + st.st_mtimespec.tv_nsec : 0;
 }
-static void Lightmaps_draw(){
+// the map's last compile (the newest of the .bsp beside it and the copy in the mod's maps/), read again when it changes;
+// nullptr while there is none
+static const BmsLightmaps* Compiled_data(){
 	// the newest of the compile's .bsp and the copy in maps/
 	const char* mapName = Map_Name( g_map );
 	std::string path;
@@ -2452,13 +2455,227 @@ static void Lightmaps_draw(){
 			globalWarningStream() << "Compiled Lighting: " << path_get_filename_start( mapName ) << " has not been compiled (no .bsp)\n";
 		else if ( !BmsGame_load( EnginePath_get() ) || !BmsGame_loadLightmaps( path.c_str(), g_lightmaps.data ) )
 			globalErrorStream() << "Compiled Lighting: " << BmsGame_error();
-		else
-			globalOutputStream() << "Compiled Lighting: " << g_lightmaps.data.faces << " faces' " << ( g_lightmaps.data.hdr ? "HDR" : "LDR" )
+		else {
+			const BmsLightmaps& d = g_lightmaps.data;
+			globalOutputStream() << "Compiled Lighting: " << d.faces << " faces' " << ( d.hdr ? "HDR" : "LDR" )
 			                     << " lightmaps from " << path.c_str() << " (vrad_dll.so)\n";
+			globalOutputStream() << "Compiled map: " << Unsigned( d.lights.size() ) << " lights, " << Unsigned( d.ambient.size() ) << " ambient samples, "
+			                     << d.clusters << " visibility clusters, " << Unsigned( d.occluders.size() ) << " occluder polygons, "
+			                     << Unsigned( d.cubemaps.size() ) << " cubemaps\n";
+		}
 		if ( !path.empty() && Lightmaps_mtime( mapName ) > mtime ) // the lighting is the last compile's: lights and props moved since show where they were
 			globalWarningStream() << "Compiled Lighting: " << path_get_filename_start( mapName ) << " was saved after its .bsp was compiled: the lighting may be out of date (recompile with Build)\n";
 	}
-	if ( g_lightmaps.data.vertices.empty() )
+	return g_lightmaps.data.vertices.empty() ? nullptr : &g_lightmaps.data;
+}
+// View > Camera > Compiled Map: what the last compile's .bsp holds besides the lightmaps
+bool g_compiledLights = false, g_compiledSamples = false, g_compiledAmbient = false, g_compiledVisibility = false, g_compiledOccluders = false;
+ToggleItem g_compiled_lights_item{ BoolExportCaller( g_compiledLights ) };
+ToggleItem g_compiled_samples_item{ BoolExportCaller( g_compiledSamples ) };
+ToggleItem g_compiled_ambient_item{ BoolExportCaller( g_compiledAmbient ) };
+ToggleItem g_compiled_visibility_item{ BoolExportCaller( g_compiledVisibility ) };
+ToggleItem g_compiled_occluders_item{ BoolExportCaller( g_compiledOccluders ) };
+template<bool* value, ToggleItem* item>
+void Compiled_toggle(){
+	*value = !*value;
+	item->update();
+	if ( g_camwnd != nullptr )
+		CamWnd_Update( *g_camwnd );
+}
+
+// Compiled Visibility: what vvis's PVS hides from the camera's cluster, and what a func_occluder's polygons cover, isn't
+// drawn; a camera outside the compiled world (in a wall, the void) sees everything
+// ponytail: a whole box hidden behind one occluder polygon only (the engine also joins neighbouring ones); things put in
+// the void since the compile are hidden with it
+class CompiledView final : public VolumeTest
+{
+	const VolumeTest& m_view;
+	const BmsLightmaps& m_data;
+	const int m_cluster;
+	bool hidden( const AABB& box ) const {
+		const float mins[3] = { box.origin.x() - box.extents.x() - 1, box.origin.y() - box.extents.y() - 1, box.origin.z() - box.extents.z() - 1 };
+		const float maxs[3] = { box.origin.x() + box.extents.x() + 1, box.origin.y() + box.extents.y() + 1, box.origin.z() + box.extents.z() + 1 };
+		if ( m_cluster >= 0 && !m_data.forLeaves( mins, maxs, [&]( const BmsLightmaps::Leaf& leaf ){ return leaf.cluster >= 0 && m_data.sees( m_cluster, leaf.cluster ); } ) )
+			return true;
+		const Vector3& eye = m_view.getViewer();
+		for ( const BmsLightmaps::Occluder& o : m_data.occluders ) {
+			const Vector3 n( o.normal[0], o.normal[1], o.normal[2] );
+			const float side = vector3_dot( n, eye ) - o.dist; // the box all on the other side of the polygon's plane
+			if ( std::fabs( side ) < 1 )
+				continue;
+			bool behind = true;
+			for ( int c = 0; c < 8 && behind; ++c ) {
+				const Vector3 corner( c & 1 ? maxs[0] : mins[0], c & 2 ? maxs[1] : mins[1], c & 4 ? maxs[2] : mins[2] );
+				behind = ( vector3_dot( n, corner ) - o.dist ) * side < 0;
+			}
+			// and inside the pyramid from the eye through the polygon's edges
+			const std::size_t count = o.points.size() / 3;
+			Vector3 middle( 0, 0, 0 );
+			for ( std::size_t i = 0; i < count; ++i )
+				middle += Vector3( o.points[i * 3], o.points[i * 3 + 1], o.points[i * 3 + 2] ) / float( count );
+			for ( std::size_t i = 0; i < count && behind; ++i ) {
+				const Vector3 a( o.points[i * 3], o.points[i * 3 + 1], o.points[i * 3 + 2] );
+				const std::size_t j = ( i + 1 ) % count;
+				const Vector3 b( o.points[j * 3], o.points[j * 3 + 1], o.points[j * 3 + 2] );
+				const Vector3 edge = vector3_cross( a - eye, b - eye );
+				const float inside = vector3_dot( edge, middle - eye );
+				for ( int c = 0; c < 8 && behind; ++c ) {
+					const Vector3 corner( c & 1 ? maxs[0] : mins[0], c & 2 ? maxs[1] : mins[1], c & 4 ? maxs[2] : mins[2] );
+					behind = vector3_dot( edge, corner - eye ) * inside > 0;
+				}
+			}
+			if ( behind )
+				return true;
+		}
+		return false;
+	}
+public:
+	CompiledView( const VolumeTest& view, const BmsLightmaps& data, int cluster ) : m_view( view ), m_data( data ), m_cluster( cluster ){
+	}
+	bool TestPoint( const Vector3& point ) const override { return m_view.TestPoint( point ); }
+	bool TestLine( const Segment& segment ) const override { return m_view.TestLine( segment ); }
+	bool TestPlane( const Plane3& plane ) const override { return m_view.TestPlane( plane ); }
+	bool TestPlane( const Plane3& plane, const Matrix4& localToWorld ) const override { return m_view.TestPlane( plane, localToWorld ); }
+	VolumeIntersectionValue TestAABB( const AABB& aabb ) const override {
+		const VolumeIntersectionValue result = m_view.TestAABB( aabb );
+		return result == c_volumeOutside || !hidden( aabb ) ? result : c_volumeOutside;
+	}
+	VolumeIntersectionValue TestAABB( const AABB& aabb, const Matrix4& localToWorld ) const override {
+		const VolumeIntersectionValue result = m_view.TestAABB( aabb, localToWorld );
+		return result == c_volumeOutside || !hidden( aabb_for_oriented_aabb_safe( aabb, localToWorld ) ) ? result : c_volumeOutside;
+	}
+	bool fill() const override { return m_view.fill(); }
+	const Matrix4& GetViewport() const override { return m_view.GetViewport(); }
+	const Matrix4& GetProjection() const override { return m_view.GetProjection(); }
+	const Matrix4& GetModelview() const override { return m_view.GetModelview(); }
+	const Matrix4& GetViewMatrix() const override { return m_view.GetViewMatrix(); }
+	const Vector3& getViewer() const override { return m_view.getViewer(); }
+	const Vector3& getViewDir() const override { return m_view.getViewDir(); }
+};
+
+// Compiled Lights: vrad's world lights (where the compile put them, instances' too) in their colour, a spot's aim as a
+// line; Ambient Samples: each leaf's ambient cube, its six sides in their light; Occluders: func_occluder's polygons
+static void Compiled_drawOverlays( const BmsLightmaps& data, const Vector3& viewer ){
+	gl().glUseProgram( 0 );
+	gl().glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+	gl().glDisable( GL_POLYGON_STIPPLE );
+	gl().glDisable( GL_ALPHA_TEST );
+	gl().glDisable( GL_POLYGON_OFFSET_FILL );
+	gl().glDisable( GL_TEXTURE_2D );
+	gl().glDisable( GL_LIGHTING );
+	gl().glDisable( GL_FOG );
+	gl().glDisable( GL_CULL_FACE );
+	gl().glDisable( GL_BLEND );
+	gl().glEnable( GL_DEPTH_TEST );
+	gl().glDepthFunc( GL_LEQUAL );
+	gl().glDepthMask( GL_TRUE );
+	gl().glDisableClientState( GL_VERTEX_ARRAY );
+	gl().glDisableClientState( GL_TEXTURE_COORD_ARRAY );
+	gl().glDisableClientState( GL_COLOR_ARRAY );
+	gl().glDisableClientState( GL_NORMAL_ARRAY );
+	const auto screen = []( const float* rgb, float scale ){ // linear light -> a visible colour
+		const float top = std::max( { rgb[0], rgb[1], rgb[2], 1e-6f } ) * scale;
+		gl().glColor3f( std::pow( std::min( rgb[0] / top, 1.f ), 1 / 2.2f ), std::pow( std::min( rgb[1] / top, 1.f ), 1 / 2.2f ), std::pow( std::min( rgb[2] / top, 1.f ), 1 / 2.2f ) );
+	};
+	if ( g_compiledLights ) {
+		gl().glLineWidth( 2 );
+		gl().glBegin( GL_LINES );
+		for ( const BmsLightmaps::Light& l : data.lights ) {
+			if ( l.type == 3 || l.type == 5 ) // the sun and the sky's ambient: no place
+				continue;
+			screen( l.colour, 1 );
+			const float r = l.type == 0 ? 4 : 8; // emit_surface: a light texture's patch
+			for ( int axis = 0; axis < 3; ++axis ) {
+				float a[3] = { l.origin[0], l.origin[1], l.origin[2] }, b[3] = { l.origin[0], l.origin[1], l.origin[2] };
+				a[axis] -= r;
+				b[axis] += r;
+				gl().glVertex3fv( a );
+				gl().glVertex3fv( b );
+			}
+			if ( l.type == 2 ) {
+				gl().glVertex3fv( l.origin );
+				gl().glVertex3f( l.origin[0] + l.direction[0] * 48, l.origin[1] + l.direction[1] * 48, l.origin[2] + l.direction[2] * 48 );
+			}
+		}
+		gl().glEnd();
+		gl().glLineWidth( 1 );
+	}
+	if ( g_compiledSamples ) {
+		// the nearer 4096 units; an 8 unit cube each, its sides in the light coming from that way, all on one scale: c / ( c + k ),
+		// k the samples' median side (a typical side shows half bright; their light spans decades)
+		std::vector<float> sides;
+		for ( const BmsLightmaps::AmbientSample& a : data.ambient )
+			for ( const auto& side : a.cube )
+				sides.push_back( std::max( { side[0], side[1], side[2] } ) );
+		std::nth_element( sides.begin(), sides.begin() + sides.size() / 2, sides.end() );
+		const float k = std::max( sides.empty() ? 0.f : sides[sides.size() / 2], 1e-12f );
+		const auto tone = [k]( float c ){ return std::pow( c / ( c + k ), 1 / 2.2f ); };
+		gl().glBegin( GL_QUADS );
+		for ( const BmsLightmaps::AmbientSample& a : data.ambient ) {
+			const Vector3 o( a.origin[0], a.origin[1], a.origin[2] );
+			if ( vector3_length_squared( o - viewer ) > 4096.f * 4096.f )
+				continue;
+			for ( int side = 0; side < 6; ++side ) {
+				const int axis = side / 2;
+				const float sign = side & 1 ? -1.f : 1.f;
+				gl().glColor3f( tone( a.cube[side][0] ), tone( a.cube[side][1] ), tone( a.cube[side][2] ) );
+				for ( int corner = 0; corner < 4; ++corner ) {
+					float p[3];
+					p[axis] = a.origin[axis] + sign * 4;
+					p[( axis + 1 ) % 3] = a.origin[( axis + 1 ) % 3] + ( corner == 1 || corner == 2 ? 4 : -4 );
+					p[( axis + 2 ) % 3] = a.origin[( axis + 2 ) % 3] + ( corner >= 2 ? 4 : -4 );
+					gl().glVertex3fv( p );
+				}
+			}
+		}
+		gl().glEnd();
+	}
+	if ( g_compiledOccluders ) {
+		gl().glEnable( GL_BLEND );
+		gl().glBlendFunc( GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA );
+		gl().glDepthMask( GL_FALSE );
+		for ( const BmsLightmaps::Occluder& o : data.occluders ) {
+			gl().glColor4f( 1, 0, 1, 0.25f );
+			gl().glBegin( GL_POLYGON );
+			for ( std::size_t i = 0; i < o.points.size(); i += 3 )
+				gl().glVertex3fv( &o.points[i] );
+			gl().glEnd();
+			gl().glColor4f( 1, 0, 1, 1 );
+			gl().glBegin( GL_LINE_LOOP );
+			for ( std::size_t i = 0; i < o.points.size(); i += 3 )
+				gl().glVertex3fv( &o.points[i] );
+			gl().glEnd();
+		}
+		gl().glDepthMask( GL_TRUE );
+		gl().glDisable( GL_BLEND );
+	}
+	gl().glColor4f( 1, 1, 1, 1 );
+}
+
+// Render Light with Compiled Ambient: the ambient term from the ambient cubes nearest the camera, not light_environment's
+static void Compiled_prepareAmbient( const BmsLightmaps* data, const Vector3& viewer ){
+	LightPreview& lp = g_lightPreview;
+	lp.ambientSamples.clear();
+	if ( data == nullptr || !g_compiledAmbient )
+		return;
+	std::vector<std::pair<float, const BmsLightmaps::AmbientSample*>> near;
+	for ( const BmsLightmaps::AmbientSample& a : data->ambient )
+		near.emplace_back( vector3_length_squared( Vector3( a.origin[0], a.origin[1], a.origin[2] ) - viewer ), &a );
+	const std::size_t keep = std::min( near.size(), LightPreview::maxAmbient );
+	std::partial_sort( near.begin(), near.begin() + keep, near.end(), []( const auto& a, const auto& b ){ return a.first < b.first; } );
+	for ( std::size_t i = 0; i < keep; ++i ) {
+		const BmsLightmaps::AmbientSample& a = *near[i].second;
+		LightPreview::Ambient sample;
+		sample.origin = Vector3( a.origin[0], a.origin[1], a.origin[2] );
+		for ( int side = 0; side < 6; ++side )
+			sample.cube[side] = Vector3( a.cube[side][0], a.cube[side][1], a.cube[side][2] );
+		lp.ambientSamples.push_back( sample );
+	}
+}
+
+static std::vector<int> g_visibleLitFaces; // Compiled Visibility: the lightmapped faces the camera's cluster sees ( -1: all )
+static void Lightmaps_draw(){
+	if ( Compiled_data() == nullptr )
 		return;
 	if ( !g_lightmaps.uploaded ) {
 		if ( g_lightmaps.texture == 0 )
@@ -2504,7 +2721,13 @@ static void Lightmaps_draw(){
 	gl().glBindBuffer( GL_ARRAY_BUFFER, g_lightmaps.buffer );
 	gl().glVertexPointer( 3, GL_FLOAT, 5 * sizeof( float ), nullptr );
 	gl().glTexCoordPointer( 2, GL_FLOAT, 5 * sizeof( float ), reinterpret_cast<const void*>( 3 * sizeof( float ) ) );
-	gl().glDrawArrays( GL_TRIANGLES, 0, GLsizei( g_lightmaps.data.vertices.size() / 5 ) );
+	if ( !g_visibleLitFaces.empty() && g_visibleLitFaces.front() == -1 )
+		gl().glDrawArrays( GL_TRIANGLES, 0, GLsizei( g_lightmaps.data.vertices.size() / 5 ) );
+	else
+		for ( const int face : g_visibleLitFaces ) {
+			const BmsLightmaps::LitFace& f = g_lightmaps.data.litFaces[face];
+			gl().glDrawArrays( GL_TRIANGLES, f.firstVertex, f.vertexCount );
+		}
 	gl().glBindBuffer( GL_ARRAY_BUFFER, 0 );
 	gl().glDisableClientState( GL_TEXTURE_COORD_ARRAY );
 	gl().glDisable( GL_POLYGON_OFFSET_FILL );
@@ -2604,7 +2827,6 @@ static bool GameRenderer_draw( int width, int height, const Matrix4& modelview, 
 // the env_fog_controller the game fogs the map with: an enabled one, the master (spawnflags 1) first
 // Render Light: the map's lights as vrad reads them (utils/vrad/lightmap.cpp ParseLightGeneric, ParseLightSpot,
 // SetLightFalloffParams; public/map_utils.cpp SetupLightNormalFromProps), gathered again when the scene changes
-#include "lightpreview.h"
 bool g_renderLight = false;
 int g_lightRange = 4096; // Render Light: only the lights within this of the camera
 ToggleItem g_render_light_item{ BoolExportCaller( g_renderLight ) };
@@ -2642,17 +2864,31 @@ static Vector3 Light_direction( Entity& entity ){
 	const float y = degrees_to_radians( angle ), p = degrees_to_radians( pitch );
 	return Vector3( std::cos( y ) * std::cos( p ), std::sin( y ) * std::cos( p ), std::sin( p ) );
 }
+// every entity, those in func_instances' maps too (vbsp merges them into the map), with what places its keys in the
+// world: its parent's transform (a func_instance's origin and angles; identity at the top)
+class InstanceEntityWalker : public scene::Graph::Walker
+{
+	const std::function<void( scene::Instance&, Entity&, const Matrix4& )>& m_visit;
+public:
+	InstanceEntityWalker( const std::function<void( scene::Instance&, Entity&, const Matrix4& )>& visit ) : m_visit( visit ){
+	}
+	bool pre( const scene::Path& path, scene::Instance& instance ) const override {
+		Entity* entity = Node_getEntity( path.top() );
+		if ( entity == nullptr )
+			return true;
+		m_visit( instance, *entity, instance.parent() != nullptr ? instance.parent()->localToWorld() : g_matrix4_identity );
+		return entity->getEntityClass().instance; // a func_instance: on into its map
+	}
+};
 static void Lights_gather( std::vector<PreviewLight>& lights, LightPreview& sky ){
 	lights.clear();
 	sky.sunColour = sky.ambient = Vector3( 0, 0, 0 );
-	Scene_forEachEntity( [&]( scene::Instance& instance ){
-		Entity* entity = Node_getEntity( instance.path().top() );
-		if ( entity == nullptr )
-			return;
+	const std::function<void( scene::Instance&, Entity&, const Matrix4& )> visit = [&]( scene::Instance& instance, Entity& entityRef, const Matrix4& toWorld ){
+		Entity* entity = &entityRef;
 		const char* classname = entity->getClassName();
 		const bool spot = string_equal( classname, "light_spot" );
 		if ( string_equal( classname, "light_environment" ) ) {
-			sky.sunDirection = Light_direction( *entity );
+			sky.sunDirection = vector3_normalised( matrix4_transformed_direction( toWorld, Light_direction( *entity ) ) );
 			sky.sunColour = Light_colour( entity->getKeyValue( "_light" ), Vector3( 0, 0, 0 ) );
 			sky.ambient = Light_colour( entity->getKeyValue( "_ambient" ), sky.sunColour * 0.5f );
 			return;
@@ -2661,6 +2897,7 @@ static void Lights_gather( std::vector<PreviewLight>& lights, LightPreview& sky 
 			return;
 		PreviewLight l;
 		string_parse_vector3( entity->getKeyValue( "origin" ), l.origin );
+		l.origin = matrix4_transformed_point( toWorld, l.origin );
 		l.colour = Light_colour( entity->getKeyValue( "_light" ), Vector3( 1, 1, 1 ) );
 		if ( const float d50 = string_read_float( entity->getKeyValue( "_fifty_percent_distance" ) ); d50 > 0 ) {
 			// 1 / f: f( 0 ) = 1, f( d50 ) = 2, f( d0 ) = 256 (vrad's SolveInverseQuadraticMonotonic, without its monotonic fix)
@@ -2688,14 +2925,15 @@ static void Lights_gather( std::vector<PreviewLight>& lights, LightPreview& sky 
 			if ( outer < inner )
 				outer = inner;
 			if ( !( inner == 180 && outer == 180 ) ) {
-				l.direction = Light_direction( *entity );
+				l.direction = vector3_normalised( matrix4_transformed_direction( toWorld, Light_direction( *entity ) ) );
 				l.inner = std::cos( degrees_to_radians( std::min( inner, 90.f ) ) );
 				l.outer = std::cos( degrees_to_radians( std::min( outer, 90.f ) ) );
 				l.exponent = string_read_float( entity->getKeyValue( "_exponent" ) );
 			}
 		}
 		lights.push_back( l );
-	} );
+	};
+	GlobalSceneGraph().traverse( InstanceEntityWalker( visit ) );
 }
 static bool g_lightsDirty = true, g_shadowsDirty = true;
 static void Lights_changed(){
@@ -2718,7 +2956,8 @@ static void RenderShadowsToggle(){
 	RenderShadows_set( !g_renderShadows );
 }
 // what casts the sun's shadow in vrad: the world's and func_detail's brushes (displacements on them too), brush entities
-// with vrad_brush_cast_shadows, prop_static models without disableshadows; the shadow pass (renderstate.cpp) then drops
+// with vrad_brush_cast_shadows, prop_static models without disableshadows, all of these in func_instances' maps too (vbsp
+// merges them); the shadow pass (renderstate.cpp) then drops
 // tools, translucent and sky surfaces
 class ShadowCasters : public scene::Graph::Walker
 {
@@ -2732,7 +2971,7 @@ public:
 			return false;
 		if ( const Entity* entity = Node_getEntity( path.top() ) ) {
 			const char* name = entity->getClassName();
-			return string_equal( name, "worldspawn" ) || string_equal( name, "func_detail" )
+			return string_equal( name, "worldspawn" ) || string_equal( name, "func_detail" ) || entity->getEntityClass().instance // its map's casters too
 			    || string_equal( entity->getKeyValue( "vrad_brush_cast_shadows" ), "1" )
 			    || ( string_equal( name, "prop_static" ) && !string_equal( entity->getKeyValue( "disableshadows" ), "1" ) );
 		}
@@ -3066,11 +3305,41 @@ void CamWnd::Cam_Draw(){
 		                      g_camwindow_globals_private.m_bOutlineModels ? m_state_outline : 0,
 		                      m_view.getViewer() );
 		const bool gameRenderer = g_gameRenderer && m_Camera.draw_mode != cd_wire && m_Camera.draw_mode != cd_solid && GameRenderer_ready();
+		// the last compile, read when something shows it
+		const BmsLightmaps* compiled = g_renderLightmaps || g_compiledLights || g_compiledSamples || g_compiledAmbient || g_compiledVisibility
+		                            || g_compiledOccluders || gameRenderer ? Compiled_data() : nullptr;
+		int cluster = -1;
+		if ( compiled != nullptr && g_compiledVisibility ) {
+			const float eye[3] = { m_view.getViewer().x(), m_view.getViewer().y(), m_view.getViewer().z() };
+			if ( const int leaf = compiled->leafAt( eye ); leaf >= 0 && leaf < int( compiled->leaves.size() ) )
+				cluster = compiled->leaves[leaf].cluster;
+		}
+		g_visibleLitFaces.assign( 1, -1 );
+		if ( cluster >= 0 ) {
+			g_visibleLitFaces.clear();
+			for ( std::size_t f = 0; f < compiled->litFaces.size(); ++f )
+				for ( const int c : compiled->litFaces[f].clusters )
+					if ( compiled->sees( cluster, c ) ) {
+						g_visibleLitFaces.push_back( int( f ) );
+						break;
+					}
+		}
+		Compiled_prepareAmbient( g_renderLight ? compiled : nullptr, m_view.getViewer() );
 		std::vector<BmsRenderFace> gameFaces;
 		if ( gameRenderer )
 			renderer.collectGameFaces( &gameFaces, m_state_gamedepth );
 
-		Scene_Render( renderer, m_view );
+		if ( gameRenderer && compiled != nullptr ) {
+			if ( const int found = BmsRender_setCompiled( g_lightmaps.path, compiled->cubemaps ); found >= 0 )
+				globalOutputStream() << "Game Renderer: " << found << " of " << Unsigned( compiled->cubemaps.size() + 1 ) << " cubemaps (with cubemapdefault) from "
+				                     << g_lightmaps.path.c_str() << '\n';
+		}
+		else if ( gameRenderer )
+			BmsRender_setCompiled( std::string(), {} );
+		if ( compiled != nullptr && g_compiledVisibility )
+			Scene_Render( renderer, CompiledView( m_view, *compiled, cluster ) );
+		else
+			Scene_Render( renderer, m_view );
 		if ( gameRenderer && !GameRenderer_draw( m_Camera.width, m_Camera.height, m_Camera.modelview, m_Camera.projection,
 		                                         Vector3( clearColour[0], clearColour[1], clearColour[2] ), gameFaces ) )
 			GameRenderer_set( false ); // its faces are only in the depth pass this time
@@ -3092,6 +3361,9 @@ void CamWnd::Cam_Draw(){
 
 	if ( g_renderLightmaps && m_Camera.draw_mode != cd_wire && m_Camera.draw_mode != cd_lighting )
 		Lightmaps_draw();
+	if ( ( g_compiledLights || g_compiledSamples || g_compiledOccluders ) && m_Camera.draw_mode != cd_lighting )
+		if ( const BmsLightmaps* compiled = Compiled_data() )
+			Compiled_drawOverlays( *compiled, m_view.getViewer() );
 
 	// prepare for 2d stuff
 	gl().glColor4f( 1, 1, 1, 1 );
@@ -3736,6 +4008,11 @@ void CamWnd_Construct(){
 	GlobalToggles_insert( "RenderWater", makeCallbackF( RenderWaterToggle ), ToggleItem::AddCallbackCaller( g_render_water_item ) );
 	GlobalToggles_insert( "GameRenderer", makeCallbackF( GameRendererToggle ), ToggleItem::AddCallbackCaller( g_game_renderer_item ) );
 	GlobalToggles_insert( "RenderLightmaps", makeCallbackF( RenderLightmapsToggle ), ToggleItem::AddCallbackCaller( g_render_lightmaps_item ) );
+	GlobalToggles_insert( "CompiledLights", makeCallbackF( Compiled_toggle<&g_compiledLights, &g_compiled_lights_item> ), ToggleItem::AddCallbackCaller( g_compiled_lights_item ) );
+	GlobalToggles_insert( "CompiledAmbientSamples", makeCallbackF( Compiled_toggle<&g_compiledSamples, &g_compiled_samples_item> ), ToggleItem::AddCallbackCaller( g_compiled_samples_item ) );
+	GlobalToggles_insert( "CompiledAmbient", makeCallbackF( Compiled_toggle<&g_compiledAmbient, &g_compiled_ambient_item> ), ToggleItem::AddCallbackCaller( g_compiled_ambient_item ) );
+	GlobalToggles_insert( "CompiledVisibility", makeCallbackF( Compiled_toggle<&g_compiledVisibility, &g_compiled_visibility_item> ), ToggleItem::AddCallbackCaller( g_compiled_visibility_item ) );
+	GlobalToggles_insert( "CompiledOccluders", makeCallbackF( Compiled_toggle<&g_compiledOccluders, &g_compiled_occluders_item> ), ToggleItem::AddCallbackCaller( g_compiled_occluders_item ) );
 	GlobalCommands_insert( "CameraFieldOfView", makeCallbackF( Camera_fieldOfViewDialog ) );
 	GlobalToggles_insert( "ShowWorkzone3d", makeCallbackF( ShowWorkzone3dToggle ), ToggleItem::AddCallbackCaller( g_show_workzone3d ) );
 	GlobalToggles_insert( "ShowSize3d", makeCallbackF( ShowSize3dToggle ), ToggleItem::AddCallbackCaller( g_show_size3d ) );
@@ -3770,6 +4047,11 @@ void CamWnd_Construct(){
 	GlobalPreferenceSystem().registerPreference( "CameraRenderWater", BoolImportStringCaller( g_renderWater ), BoolExportStringCaller( g_renderWater ) );
 	GlobalPreferenceSystem().registerPreference( "CameraGameRenderer", BoolImportStringCaller( g_gameRenderer ), BoolExportStringCaller( g_gameRenderer ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderLightmaps", BoolImportStringCaller( g_renderLightmaps ), BoolExportStringCaller( g_renderLightmaps ) );
+	GlobalPreferenceSystem().registerPreference( "CameraCompiledLights", BoolImportStringCaller( g_compiledLights ), BoolExportStringCaller( g_compiledLights ) );
+	GlobalPreferenceSystem().registerPreference( "CameraCompiledAmbientSamples", BoolImportStringCaller( g_compiledSamples ), BoolExportStringCaller( g_compiledSamples ) );
+	GlobalPreferenceSystem().registerPreference( "CameraCompiledAmbient", BoolImportStringCaller( g_compiledAmbient ), BoolExportStringCaller( g_compiledAmbient ) );
+	GlobalPreferenceSystem().registerPreference( "CameraCompiledVisibility", BoolImportStringCaller( g_compiledVisibility ), BoolExportStringCaller( g_compiledVisibility ) );
+	GlobalPreferenceSystem().registerPreference( "CameraCompiledOccluders", BoolImportStringCaller( g_compiledOccluders ), BoolExportStringCaller( g_compiledOccluders ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderFog", BoolImportStringCaller( g_camwindow_globals_private.m_bRenderFog ), BoolExportStringCaller( g_camwindow_globals_private.m_bRenderFog ) );
 	GlobalPreferenceSystem().registerPreference( "CameraShowFps", BoolImportStringCaller( g_camwindow_globals_private.m_bShowFps ), BoolExportStringCaller( g_camwindow_globals_private.m_bShowFps ) );
 	GlobalPreferenceSystem().registerPreference( "CameraRenderSkybox", BoolImportStringCaller( g_camwindow_globals_private.m_bRenderSkybox ), BoolExportStringCaller( g_camwindow_globals_private.m_bRenderSkybox ) );

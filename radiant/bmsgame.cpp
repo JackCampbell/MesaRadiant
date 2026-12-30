@@ -25,6 +25,7 @@ std::string g_error;
 std::string g_bin; // <engine>/bin/
 bool g_tried = false;
 IFileSystem* g_fs = nullptr;
+std::string g_compiledBsp; // a compile's .bsp mounted to GAME for the Game Renderer's cubemaps (BmsRender_setCompiled)
 
 std::map<int, std::string> g_vpks; // pathID number -> the .vpk name given to AddSearchPath
 int g_nextVpk = 0;
@@ -502,6 +503,140 @@ bool bspReadable( const char* path ){
 struct LuxelRect { int face, w, h, x = 0, y = 0; };
 }
 
+namespace
+{
+template<typename T> T* vradSymbol( const char* name ){
+	return static_cast<T*>( localSymbol( "vrad_dll.so", name ) );
+}
+const Vector& planeNormal( const dplane_t& plane ){
+	return plane.normal;
+}
+// what LoadBSPFile left besides the lightmaps; the HDR set when vrad ran with HDR, else the LDR one
+bool compiledLoad( BmsLightmaps& out ){
+	auto* numNodes = vradSymbol<int>( "numnodes" );
+	auto* nodes = vradSymbol<dnode_t>( "dnodes" );
+	auto* planes = vradSymbol<dplane_t>( "dplanes" );
+	auto* numPlanes = vradSymbol<int>( "numplanes" );
+	auto* numLeafs = vradSymbol<int>( "numleafs" );
+	auto* leafs = vradSymbol<dleaf_t>( "dleafs" );
+	auto* visSize = vradSymbol<int>( "visdatasize" );
+	auto* vis = vradSymbol<byte>( "dvisdata" );
+	auto* vertexes = vradSymbol<dvertex_t>( "dvertexes" );
+	auto* ambientIndexHdr = vradSymbol<CUtlVector<dleafambientindex_t>>( "g_LeafAmbientIndexHDR" );
+	auto* ambientIndexLdr = vradSymbol<CUtlVector<dleafambientindex_t>>( "g_LeafAmbientIndexLDR" );
+	auto* ambientHdr = vradSymbol<CUtlVector<dleafambientlighting_t>>( "g_LeafAmbientLightingHDR" );
+	auto* ambientLdr = vradSymbol<CUtlVector<dleafambientlighting_t>>( "g_LeafAmbientLightingLDR" );
+	auto* numLightsHdr = vradSymbol<int>( "numworldlightsHDR" );
+	auto* numLightsLdr = vradSymbol<int>( "numworldlightsLDR" );
+	auto* lightsHdr = vradSymbol<dworldlight_t>( "dworldlightsHDR" );
+	auto* lightsLdr = vradSymbol<dworldlight_t>( "dworldlightsLDR" );
+	auto* occluders = vradSymbol<CUtlVector<doccluderdata_t>>( "g_OccluderData" );
+	auto* occluderPolys = vradSymbol<CUtlVector<doccluderpolydata_t>>( "g_OccluderPolyData" );
+	auto* occluderIndices = vradSymbol<CUtlVector<int>>( "g_OccluderVertexIndices" );
+	auto* cubemaps = vradSymbol<dcubemapsample_t>( "g_CubemapSamples" );
+	auto* numCubemaps = vradSymbol<int>( "g_nCubemapSamples" );
+	if ( !numNodes || !nodes || !planes || !numPlanes || !numLeafs || !leafs || !visSize || !vis || !vertexes || !ambientIndexHdr
+	  || !ambientIndexLdr || !ambientHdr || !ambientLdr || !numLightsHdr || !numLightsLdr || !lightsHdr || !lightsLdr || !occluders
+	  || !occluderPolys || !occluderIndices || !cubemaps || !numCubemaps )
+		return false;
+
+	for ( int i = 0; i < *numNodes; ++i ) {
+		const dnode_t& node = nodes[i];
+		if ( node.planenum < 0 || node.planenum >= *numPlanes )
+			return out.nodes.clear(), true;
+		const Vector& n = planeNormal( planes[node.planenum] );
+		out.nodes.push_back( { { n.x, n.y, n.z }, planes[node.planenum].dist, { node.children[0], node.children[1] } } );
+	}
+	const bool hdrAmbient = ambientIndexHdr->Count() == *numLeafs && ambientHdr->Count() > 0;
+	const CUtlVector<dleafambientindex_t>& ambientIndex = hdrAmbient ? *ambientIndexHdr : *ambientIndexLdr;
+	const CUtlVector<dleafambientlighting_t>& ambient = hdrAmbient ? *ambientHdr : *ambientLdr;
+	const auto linear = []( const ColorRGBExp32& c, float* rgb ){
+		const float scale = std::ldexp( 1.f, c.exponent ) / 255.f;
+		rgb[0] = c.r * scale;
+		rgb[1] = c.g * scale;
+		rgb[2] = c.b * scale;
+	};
+	for ( int i = 0; i < *numLeafs; ++i ) {
+		const dleaf_t& leaf = leafs[i];
+		BmsLightmaps::Leaf out_leaf{ leaf.cluster, { float( leaf.mins[0] ), float( leaf.mins[1] ), float( leaf.mins[2] ) },
+		                                          { float( leaf.maxs[0] ), float( leaf.maxs[1] ), float( leaf.maxs[2] ) }, {} };
+		if ( i < ambientIndex.Count() ) {
+			const dleafambientindex_t& index = ambientIndex[i];
+			for ( int k = 0; k < index.ambientSampleCount && index.firstAmbientSample + k < ambient.Count(); ++k ) {
+				const dleafambientlighting_t& sample = ambient[index.firstAmbientSample + k];
+				BmsLightmaps::AmbientSample a;
+				const byte fraction[3] = { sample.x, sample.y, sample.z };
+				for ( int c = 0; c < 3; ++c )
+					a.origin[c] = out_leaf.mins[c] + ( out_leaf.maxs[c] - out_leaf.mins[c] ) * ( fraction[c] / 255.f );
+				for ( int side = 0; side < 6; ++side )
+					linear( sample.cube.m_Color[side], a.cube[side] );
+				out_leaf.samples.push_back( int( out.ambient.size() ) );
+				out.ambient.push_back( a );
+			}
+		}
+		out.leaves.push_back( std::move( out_leaf ) );
+	}
+
+	// vvis's PVS: a cluster's row run-length coded, zero bytes as a 0 and their count
+	if ( *visSize >= int( sizeof( dvis_t ) ) ) {
+		const dvis_t* header = reinterpret_cast<const dvis_t*>( vis );
+		out.clusters = header->numclusters;
+		out.rowBytes = ( out.clusters + 7 ) >> 3;
+		if ( out.clusters > 0 && int( sizeof( int ) * ( 1 + 2 * out.clusters ) ) <= *visSize ) {
+			out.pvs.assign( std::size_t( out.clusters ) * out.rowBytes, 0 );
+			for ( int c = 0; c < out.clusters; ++c ) {
+				const int offset = header->bitofs[c][DVIS_PVS];
+				if ( offset <= 0 || offset >= *visSize ) {
+					std::fill_n( &out.pvs[std::size_t( c ) * out.rowBytes], out.rowBytes, 0xff );
+					continue;
+				}
+				const byte* in = vis + offset, *end = vis + *visSize;
+				std::uint8_t* row = &out.pvs[std::size_t( c ) * out.rowBytes];
+				for ( int b = 0; b < out.rowBytes && in < end; ) {
+					if ( *in ) {
+						row[b++] = *in++;
+						continue;
+					}
+					if ( in + 1 >= end )
+						break;
+					b += in[1];
+					in += 2;
+				}
+			}
+		}
+	}
+
+	const int numLights = *numLightsHdr > 0 ? *numLightsHdr : *numLightsLdr;
+	const dworldlight_t* lights = *numLightsHdr > 0 ? lightsHdr : lightsLdr;
+	for ( int i = 0; i < numLights; ++i ) {
+		const dworldlight_t& l = lights[i];
+		out.lights.push_back( { { l.origin.x, l.origin.y, l.origin.z }, { l.intensity.x, l.intensity.y, l.intensity.z },
+		                        { l.normal.x, l.normal.y, l.normal.z }, int( l.type ), l.stopdot, l.stopdot2, l.exponent, l.radius } );
+	}
+
+	for ( const doccluderdata_t& occluder : *occluders )
+		for ( int p = 0; p < occluder.polycount; ++p ) {
+			if ( occluder.firstpoly + p >= occluderPolys->Count() )
+				break;
+			const doccluderpolydata_t& poly = ( *occluderPolys )[occluder.firstpoly + p];
+			if ( poly.planenum < 0 || poly.planenum >= *numPlanes )
+				continue;
+			const Vector& n = planeNormal( planes[poly.planenum] );
+			BmsLightmaps::Occluder o{ { n.x, n.y, n.z }, planes[poly.planenum].dist, {} };
+			for ( int v = 0; v < poly.vertexcount && poly.firstvertexindex + v < occluderIndices->Count(); ++v ) {
+				const Vector& point = vertexes[( *occluderIndices )[poly.firstvertexindex + v]].point;
+				o.points.insert( o.points.end(), { point.x, point.y, point.z } );
+			}
+			if ( o.points.size() >= 9 )
+				out.occluders.push_back( std::move( o ) );
+		}
+
+	for ( int i = 0; i < *numCubemaps; ++i )
+		out.cubemaps.push_back( { { cubemaps[i].origin[0], cubemaps[i].origin[1], cubemaps[i].origin[2] }, cubemaps[i].size } );
+	return true;
+}
+}
+
 bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 	out = {};
 	if ( !g_fs ) {
@@ -549,6 +684,10 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 	const int count = out.hdr ? *numFacesHdr : *numFaces;
 	if ( light.Count() == 0 ) {
 		g_error = std::string( bspPath ) + ": no lighting (vrad has not run on it)\n";
+		return false;
+	}
+	if ( !compiledLoad( out ) ) {
+		g_error = "vrad_dll.so: its BSP tables were not found\n";
 		return false;
 	}
 
@@ -617,6 +756,7 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 		out.vertices.insert( out.vertices.end(), { p.x, p.y, p.z, u / out.width, v / out.height } );
 	};
 	for ( const LuxelRect& rect : rects ) {
+		const int firstVertex = int( out.vertices.size() / 5 );
 		const dface_t& face = lit[rect.face];
 		const byte* samples = &light[face.lightofs]; // the first lightmap of style 0: the flat one when bumped
 		for ( int py = 0; py < rect.h + 2; ++py )
@@ -674,9 +814,60 @@ bool BmsGame_loadLightmaps( const char* bspPath, BmsLightmaps& out ){
 					for ( int k : { i * n + j, ( i + 1 ) * n + j, ( i + 1 ) * n + j + 1, i * n + j, ( i + 1 ) * n + j + 1, i * n + j + 1 } )
 						vertex( Vector( grid[k][0], grid[k][1], grid[k][2] ), grid[k][3], grid[k][4] );
 		}
+		BmsLightmaps::LitFace litFace{ firstVertex, int( out.vertices.size() / 5 ) - firstVertex, {} };
+		float mins[3] = { FLT_MAX, FLT_MAX, FLT_MAX }, maxs[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		for ( std::size_t v = std::size_t( firstVertex ) * 5; v < out.vertices.size(); v += 5 )
+			for ( int k = 0; k < 3; ++k ) {
+				mins[k] = std::min( mins[k], out.vertices[v + k] - 1 );
+				maxs[k] = std::max( maxs[k], out.vertices[v + k] + 1 );
+			}
+		out.forLeaves( mins, maxs, [&]( const BmsLightmaps::Leaf& leaf ){
+			if ( leaf.cluster >= 0 && std::find( litFace.clusters.begin(), litFace.clusters.end(), leaf.cluster ) == litFace.clusters.end() )
+				litFace.clusters.push_back( leaf.cluster );
+			return false;
+		} );
+		out.litFaces.push_back( std::move( litFace ) );
 		++out.faces;
 	}
 	return true;
+}
+
+int BmsLightmaps::leafAt( const float point[3] ) const {
+	if ( nodes.empty() )
+		return -1;
+	int n = 0;
+	while ( n >= 0 ) {
+		const Node& node = nodes[n];
+		n = node.children[point[0] * node.normal[0] + point[1] * node.normal[1] + point[2] * node.normal[2] - node.dist >= 0 ? 0 : 1];
+	}
+	return -n - 1;
+}
+
+bool BmsLightmaps::forLeaves( const float mins[3], const float maxs[3], const std::function<bool( const Leaf& )>& visit ) const {
+	if ( nodes.empty() )
+		return false;
+	static thread_local std::vector<int> stack;
+	stack.assign( 1, 0 );
+	while ( !stack.empty() ) {
+		const int n = stack.back();
+		stack.pop_back();
+		if ( n < 0 ) {
+			if ( -n - 1 < int( leaves.size() ) && visit( leaves[-n - 1] ) )
+				return true;
+			continue;
+		}
+		const Node& node = nodes[n];
+		float centre = -node.dist, extent = 0;
+		for ( int k = 0; k < 3; ++k ) {
+			centre += ( mins[k] + maxs[k] ) * 0.5f * node.normal[k];
+			extent += ( maxs[k] - mins[k] ) * 0.5f * std::fabs( node.normal[k] );
+		}
+		if ( centre + extent >= 0 )
+			stack.push_back( node.children[0] );
+		if ( centre - extent < 0 )
+			stack.push_back( node.children[1] );
+	}
+	return false;
 }
 
 // ---- the game's "GAME" search path, soundemittersystem.so, scenefilecache.so
@@ -741,6 +932,7 @@ void BmsGame_setGamePaths( const std::vector<std::string>& mounts ){
 		return;
 	g_fs->AsyncSuspend();
 	g_fs->RemoveSearchPaths( "GAME" );
+	g_compiledBsp.clear(); // mounted again by the next frame
 	for ( const std::string& mount : mounts )
 		if ( const std::string name = searchPathName( mount ); !name.empty() )
 			g_fs->AddSearchPath( name.c_str(), "GAME" );
@@ -805,6 +997,8 @@ std::string BmsScenes_string( int index ){
 #include "tier1/convar.h"
 #include "appframework/ilaunchermgr.h"
 #include "materialsystem/imaterialsystem.h"
+#include "materialsystem/itexture.h"
+#include "texture_group_names.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imesh.h"
 #include "materialsystem/materialsystem_config.h"
@@ -998,6 +1192,48 @@ bool BmsRender_ready(){
 	return g_renderReady;
 }
 
+namespace
+{
+std::vector<BmsLightmaps::Cubemap> g_cubemaps;
+std::vector<ITexture*> g_cubemapTextures; // g_cubemaps' textures, then the map's cubemapdefault (the last: the fallback)
+ITexture* findCubemap( const std::string& name ){
+	// the engine's names: the LDR one (the frames draw LDR), else vrad's HDR one
+	for ( const std::string& candidate : { name, name + ".hdr" } ) {
+		ITexture* texture = g_materials->FindTexture( candidate.c_str(), TEXTURE_GROUP_CUBE_MAP, false );
+		if ( texture != nullptr && !texture->IsError() ) {
+			texture->IncrementReferenceCount();
+			return texture;
+		}
+	}
+	return nullptr;
+}
+}
+
+int BmsRender_setCompiled( const std::string& bspPath, const std::vector<BmsLightmaps::Cubemap>& cubemaps ){
+	if ( !g_renderReady || bspPath == g_compiledBsp )
+		return -1;
+	for ( ITexture* texture : g_cubemapTextures )
+		if ( texture != nullptr )
+			texture->DecrementReferenceCount();
+	g_cubemapTextures.clear();
+	if ( !g_compiledBsp.empty() )
+		g_fs->RemoveSearchPath( g_compiledBsp.c_str(), "GAME" );
+	g_compiledBsp = bspPath;
+	g_cubemaps = cubemaps;
+	if ( bspPath.empty() )
+		return 0;
+	g_fs->AddSearchPath( bspPath.c_str(), "GAME", PATH_ADD_TO_HEAD );
+	std::string map = bspPath.substr( bspPath.find_last_of( '/' ) + 1 );
+	map.resize( map.size() - 4 );
+	for ( const BmsLightmaps::Cubemap& c : cubemaps )
+		g_cubemapTextures.push_back( findCubemap( "maps/" + map + "/c" + std::to_string( c.origin[0] ) + "_" + std::to_string( c.origin[1] ) + "_" + std::to_string( c.origin[2] ) ) );
+	ITexture* fallback = findCubemap( "maps/" + map + "/cubemapdefault" );
+	if ( fallback == nullptr )
+		fallback = findCubemap( "engine/defaultcubemap" );
+	g_cubemapTextures.push_back( fallback );
+	return int( std::count_if( g_cubemapTextures.begin(), g_cubemapTextures.end(), []( ITexture* t ){ return t != nullptr; } ) );
+}
+
 bool BmsRender_frame( int& width, int& height, const float modelview[16], const float projection[16], const float clear[3],
                       const std::vector<BmsRenderFace>& faces, std::vector<std::uint8_t>& rgba ){
 	if ( !g_renderReady )
@@ -1007,10 +1243,31 @@ bool BmsRender_frame( int& width, int& height, const float modelview[16], const 
 	height = std::clamp( height, 1, c_backHeight );
 	rgba.resize( std::size_t( width ) * height * 4 );
 
-	std::map<IMaterial*, std::vector<const BmsRenderFace*>> byMaterial;
-	for ( const BmsRenderFace& face : faces )
-		if ( face.vertices.size() >= 15 )
-			byMaterial[renderMaterial( face.material )].push_back( &face );
+	// by material and the cubemap nearest the face's middle (vbsp's choice for env_cubemap materials)
+	std::map<std::pair<IMaterial*, ITexture*>, std::vector<const BmsRenderFace*>> byMaterial;
+	for ( const BmsRenderFace& face : faces ) {
+		if ( face.vertices.size() < 15 )
+			continue;
+		ITexture* cubemap = g_cubemapTextures.empty() ? nullptr : g_cubemapTextures.back();
+		if ( !g_cubemaps.empty() ) {
+			float middle[3] = { 0, 0, 0 };
+			const std::size_t n = face.vertices.size() / 5;
+			for ( std::size_t i = 0; i < n; ++i )
+				for ( int k = 0; k < 3; ++k )
+					middle[k] += face.vertices[i * 5 + k] / n;
+			float best = FLT_MAX;
+			for ( std::size_t c = 0; c < g_cubemaps.size(); ++c ) {
+				float d = 0;
+				for ( int k = 0; k < 3; ++k )
+					d += ( middle[k] - g_cubemaps[c].origin[k] ) * ( middle[k] - g_cubemaps[c].origin[k] );
+				if ( d < best && g_cubemapTextures[c] != nullptr ) {
+					best = d;
+					cubemap = g_cubemapTextures[c];
+				}
+			}
+		}
+		byMaterial[{ renderMaterial( face.material ), cubemap }].push_back( &face );
+	}
 
 	g_materials->BeginFrame( 0.016f );
 	{
@@ -1035,7 +1292,9 @@ bool BmsRender_frame( int& width, int& height, const float modelview[16], const 
 		context->SetToneMappingScaleLinear( Vector( 1, 1, 1 ) );
 		context->BindLightmapPage( MATERIAL_SYSTEM_LIGHTMAP_PAGE_WHITE );
 
-		for ( const auto& [ material, list ] : byMaterial ) {
+		for ( const auto& [ key, list ] : byMaterial ) {
+			const auto [ material, cubemap ] = key;
+			context->BindLocalCubemap( cubemap );
 			context->Bind( material );
 			IMesh* mesh = context->GetDynamicMesh();
 			int maxVertices = 0, maxIndices = 0;

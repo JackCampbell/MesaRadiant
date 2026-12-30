@@ -431,7 +431,8 @@ public:
 		const EntityClass& eclass = entity.getEntityClass();
 		if ( string_equal_prefix( entity.getClassName(), "trigger_" ) || string_equal_prefix( entity.getClassName(), "filter_" ) )
 			return true;
-		if ( entity.isContainer() || eclass.decal_is || eclass.overlay_is || !string_empty( entity.getKeyValue( "NPCType" ) ) // npc_maker: its NPC
+		if ( entity.isContainer() || eclass.decal_is || eclass.overlay_is || eclass.instance // func_instance: vbsp merges its map in
+		  || !string_empty( entity.getKeyValue( "NPCType" ) ) // npc_maker: its NPC
 		  || string_equal( entity.getClassName(), "keyframe_rope" ) || string_equal( entity.getClassName(), "move_rope" ) )
 			return false;
 		const char* model = entity.getKeyValue( "model" );

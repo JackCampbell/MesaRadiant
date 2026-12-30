@@ -25,6 +25,10 @@ struct LightPreview
 	Matrix4 sunViewProj = g_matrix4_identity; // world -> the shadow map's clip space
 	float shadowBias = 0, shadowTexel = 0;    // in the map's 0..1 depth; 1 / its size
 	float shadowNormal = 0;                   // units the lookup moves off the surface along its normal
+	// Compiled Ambient: vrad's ambient cubes nearest the camera (sides +x -x +y -y +z -z, linear); empty: the ambient above
+	static constexpr std::size_t maxAmbient = 16;
+	struct Ambient { Vector3 origin; Vector3 cube[6]; };
+	std::vector<Ambient> ambientSamples;
 };
 // the sun's shadow map (renderstate.cpp): the scene is drawn into it between these; begin false: it can't be made
 bool LightShadow_begin( int size );
