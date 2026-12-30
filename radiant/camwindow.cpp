@@ -2553,6 +2553,38 @@ public:
 	const Vector3& getViewDir() const override { return m_view.getViewDir(); }
 };
 
+// the first frame of a map: everything in it drawn, nothing culled, so the materials, decals, sprites and textures that
+// load when first drawn load while the map loads, not as the camera turns to them
+class WarmUpView final : public VolumeTest
+{
+	const VolumeTest& m_view;
+public:
+	WarmUpView( const VolumeTest& view ) : m_view( view ){
+	}
+	bool TestPoint( const Vector3& point ) const override { return true; }
+	bool TestLine( const Segment& segment ) const override { return true; }
+	bool TestPlane( const Plane3& plane ) const override { return true; }
+	bool TestPlane( const Plane3& plane, const Matrix4& localToWorld ) const override { return true; }
+	VolumeIntersectionValue TestAABB( const AABB& aabb ) const override { return c_volumePartial; }
+	VolumeIntersectionValue TestAABB( const AABB& aabb, const Matrix4& localToWorld ) const override { return c_volumePartial; }
+	bool fill() const override { return m_view.fill(); }
+	const Matrix4& GetViewport() const override { return m_view.GetViewport(); }
+	const Matrix4& GetProjection() const override { return m_view.GetProjection(); }
+	const Matrix4& GetModelview() const override { return m_view.GetModelview(); }
+	const Matrix4& GetViewMatrix() const override { return m_view.GetViewMatrix(); }
+	const Vector3& getViewer() const override { return m_view.getViewer(); }
+	const Vector3& getViewDir() const override { return m_view.getViewDir(); }
+};
+static bool WarmUp_needed(){
+	static const scene::Node* root = nullptr;
+	static std::string name;
+	if ( &GlobalSceneGraph().root() == root && name == Map_Name( g_map ) )
+		return false;
+	root = &GlobalSceneGraph().root();
+	name = Map_Name( g_map );
+	return true;
+}
+
 // Compiled Lights: vrad's world lights (where the compile put them, instances' too) in their colour, a spot's aim as a
 // line; Ambient Samples: each leaf's ambient cube, its six sides in their light; Occluders: func_occluder's polygons
 static void Compiled_drawOverlays( const BmsLightmaps& data, const Vector3& viewer ){
@@ -3336,7 +3368,13 @@ void CamWnd::Cam_Draw(){
 		}
 		else if ( gameRenderer )
 			BmsRender_setCompiled( std::string(), {} );
-		if ( compiled != nullptr && g_compiledVisibility )
+		if ( WarmUp_needed() ) {
+			QElapsedTimer timer;
+			timer.start();
+			Scene_Render( renderer, WarmUpView( m_view ) );
+			globalOutputStream() << "Camera: the map's materials loaded (" << int( timer.elapsed() ) << " ms)\n";
+		}
+		else if ( compiled != nullptr && g_compiledVisibility )
 			Scene_Render( renderer, CompiledView( m_view, *compiled, cluster ) );
 		else
 			Scene_Render( renderer, m_view );
