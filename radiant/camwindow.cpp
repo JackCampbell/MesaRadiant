@@ -3371,7 +3371,9 @@ void CamWnd::Cam_Draw(){
 		if ( WarmUp_needed() ) {
 			QElapsedTimer timer;
 			timer.start();
+			GlobalEntityCreator().setWarmUp( true );
 			Scene_Render( renderer, WarmUpView( m_view ) );
+			GlobalEntityCreator().setWarmUp( false );
 			globalOutputStream() << "Camera: the map's materials loaded (" << int( timer.elapsed() ) << " ms)\n";
 		}
 		else if ( compiled != nullptr && g_compiledVisibility )

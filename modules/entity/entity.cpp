@@ -184,6 +184,10 @@ public:
 	void setClassFilter( bool ( *match )( const char* classname ) ) override {
 		g_customClassFilter = match;
 	}
+	void setWarmUp( bool on ) override {
+		extern bool g_entityWarmUp;
+		g_entityWarmUp = on;
+	}
 	bool effectsPlaying() const override {
 		return g_effectLastDrawn >= 0 && entity_effectTime() - g_effectLastDrawn < 0.5f;
 	}
@@ -450,6 +454,7 @@ bool entity_filteredBesidesGameView( Entity& entity ){
 
 // Game View on: what stays drawn loses its editor-only extras (angle arrows)
 bool g_entityGameView = false;
+bool g_entityWarmUp = false;
 class GameViewFlag : public Filter
 {
 public:

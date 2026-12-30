@@ -831,7 +831,8 @@ public:
 			aabb_extend_by_point_safe( sight, laser || m_beamStart.empty() ? world_origin() : ( *m_beamStart.begin() )->world_origin() );
 			aabb_extend_by_point_safe( sight, ( *m_beamEnd.begin() )->world_origin() );
 		}
-		const bool animate = solid && ( getSelectable().isSelected()
+		extern bool g_entityWarmUp;
+		const bool animate = solid && ( g_entityWarmUp || getSelectable().isSelected()
 		                     || ( g_entityGameView && startsOn() && vector3_length( sight.origin - viewer ) < 4096 + vector3_length( sight.extents )
 		                          && volume.TestAABB( sight ) != c_volumeOutside ) );
 		bool particlesDrawn = false;
